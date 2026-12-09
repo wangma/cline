@@ -42,6 +42,44 @@ deleting the beta app (stable was never touched). Beta users get the stable
 version of a graduated feature through the normal stable release of the
 stable app they still have installed.
 
+## Internal builds
+
+An internal (dogfood) build is a release-mode bundle compiled from our own
+checkout. It is a third channel next to stable and beta, and it is never
+published anywhere:
+
+- Product name `Cline Internal`, bundle identifier `bot.cline.app.internal` —
+  set by [`src-tauri/tauri.internal.conf.json`](./src-tauri/tauri.internal.conf.json),
+  so an internal install runs **side by side** with a released Cline (the
+  single-instance plugin is keyed on the bundle identifier).
+- No updater endpoints, so an internal build never pulls a public release:
+  `updates_enabled` in `main.rs` keys off the endpoint list, which hides the
+  update menu item and skips update checks entirely.
+- Version `0.0.51-internal.<yyyymmdd>.<commit>[.dirty]`, derived from git at
+  build time by [`scripts/internal-version.ts`](./scripts/internal-version.ts)
+  instead of a committed `package.json`/`tauri.conf.json` bump. The
+  `-internal` prerelease tag is what
+  [`webview/lib/app-channel.ts`](./webview/lib/app-channel.ts) maps to the
+  "Cline Internal" product name in the window title, sidebar and About view;
+  being a prerelease it also sorts *below* the base version, so an internal
+  build never claims to be newer than the release it was cut from.
+
+```bash
+cd apps/examples/desktop-app
+bun run version:internal   # print the version this checkout would build
+bun run build:internal     # release build -> src-tauri/target/release/bundle/deb/*.deb
+```
+
+`build:internal` layers the internal config over the base one, writes the
+version into `src-tauri/target/internal/version.conf.json` (generated, inside
+`target/` so the checkout stays clean), and exports
+`CLINE_DESKTOP_BUILD_VERSION` so `tauri build`'s `beforeBuildCommand` inlines
+the same string into the sidecar bundle — that is what
+`get_process_context.appVersion` reports back to the UI. Tauri flags pass
+through, e.g. `bun run scripts/build-internal.ts --bundles deb`, and
+`--reuse-frontend` re-bundles with the existing SDK/CLI/Next artifacts when you
+are only iterating on bundle metadata.
+
 ## Branch model
 
 `desktop-experimental` is a long-lived branch where experimental features

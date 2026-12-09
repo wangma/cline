@@ -6,6 +6,7 @@ import {
 	compileCliBinary,
 	installOpenTuiNativeVariants,
 } from "../../../cli/script/compile-binary";
+import { internalVersionDefineArgs } from "./internal-version";
 import { telemetryDefineArgs } from "./telemetry-define-args";
 import {
 	inputListPath,
@@ -112,7 +113,10 @@ const bundleDesktopBackend = async (): Promise<void> => {
 	cpSync(`${REPO_ROOT}/sdk/packages/core/dist/plugin-runtime`, runtime, {
 		recursive: true,
 	});
-	const defines = telemetryDefineArgs();
+	// Internal builds (scripts/build-internal.ts) also stamp their own version
+	// here; published builds inline "" so the sidecar falls back to
+	// package.json. See internalVersionDefineArgs.
+	const defines = [...telemetryDefineArgs(), ...internalVersionDefineArgs()];
 	const metafile = inputListPath("backend").replace(/\.json$/, ".meta.json");
 	await $`bun build ./sidecar/index.ts --target bun --minify ${defines} --outfile ${DESKTOP_BACKEND_BUNDLE} --metafile=${metafile}`;
 	const { inputs } = JSON.parse(readFileSync(metafile, "utf8")) as {

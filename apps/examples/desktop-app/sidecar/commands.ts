@@ -211,6 +211,12 @@ import type {
 import { LOCAL_ENVIRONMENT_ID } from "./types";
 import { pickWorkspaceDirectory } from "./workspace-picker";
 
+// Internal builds stamp their own version into this bundle at build time
+// (scripts/internal-version.ts); published builds inline "" and fall back to
+// the version the release bump wrote into package.json.
+const APP_VERSION =
+	process.env.CLINE_DESKTOP_BUILD_VERSION?.trim() || packageJson.version;
+
 // All child processes in this module run asynchronously: the sidecar is a
 // single event loop shared by every UI command and streaming chat session, so
 // a synchronous exec (git, folder picker, editor discovery) freezes the whole
@@ -2338,7 +2344,7 @@ export async function handleCommand(
 			taskWorktreeRoot:
 				binding.kind === "local" ? taskWorktreesRoot() : undefined,
 			platform: binding.remote?.platform ?? process.platform,
-			appVersion: packageJson.version,
+			appVersion: APP_VERSION,
 			runningSessionCount,
 			activeEnvironmentId: ctx.activeEnvironmentId,
 			remoteEnvironment:

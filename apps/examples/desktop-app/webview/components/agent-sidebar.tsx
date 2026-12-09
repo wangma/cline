@@ -103,7 +103,9 @@ import type {
 import { formatCostUsd, formatTokenCount } from "@/hooks/use-session-history";
 import {
 	BETA_PRODUCT_NAME,
+	INTERNAL_PRODUCT_NAME,
 	isBetaVersion,
+	isInternalVersion,
 	productNameForVersion,
 } from "@/lib/app-channel";
 import { desktopClient } from "@/lib/desktop-client";
@@ -970,6 +972,15 @@ export function AgentSidebar({
 								variant="secondary"
 							>
 								Beta
+							</Badge>
+						) : null}
+						{!isCollapsed && isInternalVersion(appVersion) ? (
+							<Badge
+								className="ml-0.5 px-1.5 py-0 text-[10px] uppercase tracking-wide"
+								title={`${INTERNAL_PRODUCT_NAME} — built from our own checkout; installs side by side with released builds and never auto-updates`}
+								variant="secondary"
+							>
+								Internal
 							</Badge>
 						) : null}
 						{!isCollapsed ? <AppUpdateIndicator /> : null}

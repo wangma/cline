@@ -18,7 +18,11 @@ import {
 	restartToApplyUpdate,
 	useAppUpdateStatus,
 } from "@/hooks/use-app-update";
-import { isBetaVersion, productNameForVersion } from "@/lib/app-channel";
+import {
+	isBetaVersion,
+	isInternalVersion,
+	productNameForVersion,
+} from "@/lib/app-channel";
 import {
 	CHANGELOG_URL_ON_GITHUB,
 	type ChangelogRelease,
@@ -260,6 +264,11 @@ export function AboutContent({
 						{isBetaVersion(appVersion) ? (
 							<Badge className="uppercase tracking-wide" variant="secondary">
 								Beta
+							</Badge>
+						) : null}
+						{isInternalVersion(appVersion) ? (
+							<Badge className="uppercase tracking-wide" variant="secondary">
+								Internal
 							</Badge>
 						) : null}
 					</span>
