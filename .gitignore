@@ -6,6 +6,9 @@ tmp
 .vscode-test/
 *.vsix
 
+# Fork release artifacts (built by scripts/fork-build.sh, never committed)
+release/
+
 .DS_Store
 .idea
 .husky/_/

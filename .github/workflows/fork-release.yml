@@ -1,0 +1,117 @@
+name: fork-release
+
+# Publishes a self-contained VS Code extension build from the wangma/cline
+# release line. Push an annotated tag that matches `cline-vscode-*` (see
+# scripts/fork-release.sh) and this workflow builds the VSIX and creates a
+# GitHub Release with the artifact and its SHA-256 checksum.
+#
+# The build uses only sources committed in this repository; it never clones or
+# pulls the upstream cline/cline repository.
+
+on:
+    push:
+        tags:
+            - "cline-vscode-*"
+
+permissions:
+    contents: write
+
+concurrency:
+    group: fork-release-${{ github.ref_name }}
+    cancel-in-progress: false
+
+jobs:
+    release:
+        name: Build and publish release
+        runs-on: ubuntu-latest
+        steps:
+            - name: Checkout tagged commit
+              uses: actions/checkout@v4
+
+            - name: Setup Bun
+              uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: "1.4.2"
+
+            # setup-bun provides no Node runtime, and vsce runs
+            # vscode:prepublish through npm. Node 22 matches the runtime the
+            # extension bundle targets.
+            - name: Setup Node.js
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+
+            - name: Install workspace dependencies
+              run: bun install --frozen-lockfile
+
+            # @cline/* are workspace packages that resolve through their dist/
+            # output, so they must be built before esbuild runs.
+            - name: Build SDK packages
+              run: bun run build:sdk
+
+            - name: Assert better-sqlite3 native binary present
+              working-directory: apps/vscode
+              run: |
+                  NODE_FILE="node_modules/better-sqlite3/build/Release/better_sqlite3.node"
+                  if [ ! -f "$NODE_FILE" ]; then
+                    echo "ERROR: better-sqlite3 native binary missing at apps/vscode/$NODE_FILE"
+                    echo "(bun trustedDependencies postinstall likely did not run)"
+                    exit 1
+                  fi
+                  echo "Found better-sqlite3 native binary: $NODE_FILE"
+
+            # vsce package runs vscode:prepublish (`bun run package`:
+            # check-types + lint + build:webview + esbuild --production), so
+            # this single step performs the whole build.
+            - name: Build VSIX
+              id: build
+              working-directory: apps/vscode
+              env:
+                  CLINE_ENVIRONMENT: production
+              run: |
+                  set -euo pipefail
+                  VERSION=$(node -p "require('./package.json').version")
+                  DATE=$(date +%Y%m%d)
+                  ARTIFACT="cline-vscode-${VERSION}-${DATE}.vsix"
+                  mkdir -p ../../release
+
+                  # vsce reads README.md from the extension root; the
+                  # marketplace-flavored README is swapped in for packaging
+                  # and restored afterwards.
+                  node scripts/marketplace-readme.mjs swap-in
+                  trap 'node scripts/marketplace-readme.mjs restore' EXIT
+
+                  # --no-dependencies: the extension is fully esbuild-bundled,
+                  # and the @cline/* workspace links point outside the package.
+                  ./node_modules/.bin/vsce package \
+                    --no-dependencies \
+                    --allow-package-secrets sendgrid \
+                    --out "../../release/${ARTIFACT}"
+
+                  cd ../..
+                  ( cd release && sha256sum "$ARTIFACT" > "${ARTIFACT}.sha256" )
+                  echo "artifact=${ARTIFACT}" >> "$GITHUB_OUTPUT"
+
+            - name: Publish GitHub Release
+              uses: softprops/action-gh-release@v2
+              with:
+                  name: ${{ github.ref_name }}
+                  tag_name: ${{ github.ref_name }}
+                  fail_on_unmatched_files: true
+                  body: |
+                      Self-contained build of the wangma/cline fork.
+
+                      - Source: ${{ github.server_url }}/${{ github.repository }} @ ${{ github.sha }}
+                      - Release line: `internal-build`
+                      - Upstream baseline: `cline/cline` v4.1.28 plus local commits (see FORK.md)
+                      - Build host: GitHub Actions `ubuntu-latest`, Node 22, Bun 1.4.2
+
+                      Assets:
+
+                      - `${{ steps.build.outputs.artifact }}` — VS Code extension package
+                      - `${{ steps.build.outputs.artifact }}.sha256` — checksum
+
+                      Install: `code --install-extension <artifact> --force`
+                  files: |
+                      release/${{ steps.build.outputs.artifact }}
+                      release/${{ steps.build.outputs.artifact }}.sha256

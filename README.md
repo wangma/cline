@@ -8,6 +8,11 @@
 The open source coding agent in your IDE, terminal, & desktop!
 </p>
 
+> **Fork note (wangma/cline):** this repository is a self-maintained fork with its
+> own release line on the `internal-build` branch. See [FORK.md](FORK.md) for the
+> build instructions, local modification list, and release downloads. Upstream:
+> [cline/cline](https://github.com/cline/cline).
+
 <div align="center">
 
 <div align="center">
