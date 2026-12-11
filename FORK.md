@@ -28,6 +28,8 @@
 | --- | --- | --- |
 | `feat(desktop): add internal build channel` | `apps/examples/desktop-app` 增加 internal 构建通道：`build-internal.ts`、`internal-version.ts`、`tauri.internal.conf.json`、internal 版本号测试 | 让桌面端可以产出独立于上游发布渠道的内部构建 |
 | `chore(fork): adopt wangma release line` | 新增 `FORK.md`、`scripts/fork-build.sh`、`scripts/fork-release.sh`、`.github/workflows/fork-release.yml`；README 增加 fork 说明；`.gitignore` 忽略 `release/`；删除 `apps/vscode/proto/cline/ui.proto` 中一处多余空行 | 按 fork-playbook 建立可复现构建与独立发布线；`ui.proto` 的空行会让 `buf format -w` 在每次 lint 时改写工作树，破坏“构建后工作树不变”的要求 |
+| `ci(fork): ...` | 修正 tag 触发工作流：README 恢复改用绝对目录、产物日期从 tag 推导、失败时把构建日志尾部写成 check-run annotation | 首次 Actions 运行在 vsce 成功后因 EXIT trap 的相对路径 `MODULE_NOT_FOUND` 失败；UTC runner 的日期与 tag 不一致 |
+| `docs(fork): ...` | 在 `FORK.md` 记录已发布 Release 的下载链接与 SHA-256 | 让文档直接指向可校验的产物 |
 
 上游 LICENSE（MIT）与来源说明保持不变；所有本地改动都可以通过 git 历史识别。
 
