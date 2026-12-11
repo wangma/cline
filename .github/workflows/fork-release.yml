@@ -70,23 +70,32 @@ jobs:
                   CLINE_ENVIRONMENT: production
               run: |
                   set -euo pipefail
+                  LOG=/tmp/build-vsix.log
+                  exec > >(tee -a "$LOG") 2>&1
+                  # Actions step logs need authentication to download, but
+                  # check-run annotations are public. Surface the tail of the
+                  # captured log as an annotation so failures are diagnosable.
+                  trap 'status=$?; echo "::error title=Build VSIX failed::$(tail -n 40 "$LOG" | tr "\n" " " | cut -c1-60000)"; exit $status' ERR
+                  set -x
+
+                  echo "::notice::node=$(node -v) bun=$(bun -v) npm=$(npm -v)"
+                  ls -l node_modules/.bin/vsce
+
                   VERSION=$(node -p "require('./package.json').version")
                   DATE=$(date +%Y%m%d)
                   ARTIFACT="cline-vscode-${VERSION}-${DATE}.vsix"
                   mkdir -p ../../release
 
-                  # vsce reads README.md from the extension root; the
-                  # marketplace-flavored README is swapped in for packaging
-                  # and restored afterwards.
+                  echo "::notice::marketplace-readme swap-in"
                   node scripts/marketplace-readme.mjs swap-in
                   trap 'node scripts/marketplace-readme.mjs restore' EXIT
 
-                  # --no-dependencies: the extension is fully esbuild-bundled,
-                  # and the @cline/* workspace links point outside the package.
+                  echo "::notice::starting vsce package"
                   ./node_modules/.bin/vsce package \
                     --no-dependencies \
                     --allow-package-secrets sendgrid \
                     --out "../../release/${ARTIFACT}"
+                  echo "::notice::vsce package finished"
 
                   cd ../..
                   ( cd release && sha256sum "$ARTIFACT" > "${ARTIFACT}.sha256" )
