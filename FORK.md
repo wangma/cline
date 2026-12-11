@@ -13,7 +13,7 @@
 | 上游 remote | `upstream` → `cline/cline`（经 `https://gh-proxy.org/` 镜像，仅用于同步） |
 | 上游基线 | `v4.1.28`（`cbc7d14`） |
 | 扩展版本 | `4.1.28`（`apps/vscode/package.json`） |
-| Release 下载 | <https://github.com/wangma/cline/releases> |
+| Release 下载 | [cline-vscode-4.1.28-20261212](https://github.com/wangma/cline/releases/tag/cline-vscode-4.1.28-20261212) |
 
 `internal-build` 已包含 `origin/main` 的全部提交（同步到 `fa6a345`）。
 截至 2026-12-12，上游 `cline/cline` 的 main 为 `e75f316`，尚未合并到本发布线；
@@ -151,3 +151,13 @@ bash scripts/fork-build.sh            # 合并后必须重新验证本地补丁�
 - 上游：<https://github.com/cline/cline>
 - 基线：`v4.1.28`（`cbc7d14`）
 - License：MIT，见 [LICENSE](LICENSE)
+
+## 9. 已发布的 Release
+
+| Tag | 产物 | SHA-256 |
+| --- | --- | --- |
+| [cline-vscode-4.1.28-20261212](https://github.com/wangma/cline/releases/tag/cline-vscode-4.1.28-20261212) | `cline-vscode-4.1.28-20261212.vsix`（14,277,372 字节） | `45eeb64d3614ba2f70526ee13d35633d0d5b99cb2c6cd0cd43c71ce1d57c933c` |
+
+该 Release 由 GitHub Actions 在 tag 推送后自动构建（源码提交 `fb4a4e3`），
+资产包含 `.vsix` 与 `.vsix.sha256`，下载后可用
+`sha256sum -c cline-vscode-4.1.28-20261212.vsix.sha256` 校验。
