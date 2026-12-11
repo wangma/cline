@@ -70,6 +70,7 @@ jobs:
                   CLINE_ENVIRONMENT: production
               run: |
                   set -euo pipefail
+                  EXT_DIR="$PWD"
                   LOG=/tmp/build-vsix.log
                   exec > >(tee -a "$LOG") 2>&1
                   # Actions step logs need authentication to download, but
@@ -82,13 +83,21 @@ jobs:
                   ls -l node_modules/.bin/vsce
 
                   VERSION=$(node -p "require('./package.json').version")
-                  DATE=$(date +%Y%m%d)
+                  # Keep the artifact name in sync with the release tag
+                  # (cline-vscode-<version>-<YYYYMMDD>) regardless of the
+                  # runner's timezone.
+                  TAG_DATE="${GITHUB_REF_NAME##*-}"
+                  if [[ "$TAG_DATE" =~ ^[0-9]{8}$ ]]; then
+                    DATE="$TAG_DATE"
+                  else
+                    DATE=$(date -u +%Y%m%d)
+                  fi
                   ARTIFACT="cline-vscode-${VERSION}-${DATE}.vsix"
                   mkdir -p ../../release
 
                   echo "::notice::marketplace-readme swap-in"
                   node scripts/marketplace-readme.mjs swap-in
-                  trap 'node scripts/marketplace-readme.mjs restore' EXIT
+                  trap 'cd "$EXT_DIR" && node scripts/marketplace-readme.mjs restore' EXIT
 
                   echo "::notice::starting vsce package"
                   ./node_modules/.bin/vsce package \
