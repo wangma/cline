@@ -56,6 +56,28 @@ npm_config_build_from_source=true bun install --frozen-lockfile
 
 构建脚本不包含任何 `git clone` / `git pull` 上游仓库的动作，也不依赖上游 release。
 
+### 提交前钩子：gitleaks
+
+仓库启用了 husky + gitleaks 的密钥扫描（`.husky/pre-commit`、`.gitleaks.toml`）。
+未安装 `gitleaks` 时 `git commit` 会直接失败。Linux 安装（以 aarch64 为例）：
+
+```bash
+VER=8.30.1
+curl -sSLO "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/gitleaks_${VER}_linux_arm64.tar.gz"
+curl -sSLO "https://github.com/gitleaks/gitleaks/releases/download/v${VER}/gitleaks_${VER}_checksums.txt"
+grep linux_arm64.tar.gz "gitleaks_${VER}_checksums.txt" | sha256sum -c -
+tar xzf "gitleaks_${VER}_linux_arm64.tar.gz"
+install -m 0755 gitleaks ~/.local/bin/gitleaks   # 需确保 ~/.local/bin 在 PATH 中
+gitleaks version
+```
+
+macOS 用 `brew install gitleaks`；x86_64 Linux 把 `linux_arm64` 换成 `linux_x64`。
+GitHub 资产 CDN 偶尔限速，`curl -C - -O` 可断点续传。
+
+误报处理：优先在代码行尾加 `# gitleaks:allow`（本仓库已有先例），或在
+`.gitleaks.toml` 的 `[allowlist]` 中按路径/正则排除；历史提交的指纹写入
+`.gitleaksignore`。不要用 `git commit --no-verify` 绕过扫描。
+
 ## 4. 一键构建
 
 ```bash
