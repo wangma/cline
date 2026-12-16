@@ -36,6 +36,21 @@ expectEqual(lan.publicUrl, "https://example.ngrok-free.app", "LAN public URL");
 expectEqual(lan.roomSecret, "invite-123", "LAN room secret");
 expectEqual(lan.workspaceRoot, "/tmp/workspace", "workspace root");
 expectEqual(
+	lan.allowedBrowseRoots.join(","),
+	"/tmp/workspace",
+	"default browse roots follow workspace root",
+);
+
+const configuredRoots = resolveClineHubServerOptions({
+	WORKSPACE_ROOT: "/tmp/workspace",
+	CLINE_HUB_BROWSE_ROOTS: "/tmp/workspace:/srv/projects",
+});
+expectEqual(
+	configuredRoots.allowedBrowseRoots.join(","),
+	"/tmp/workspace,/srv/projects",
+	"configured browse roots",
+);
+expectEqual(
 	buildInviteUrl(lan.publicUrl, lan.roomSecret),
 	"https://example.ngrok-free.app/?roomSecret=invite-123",
 	"invite URL",

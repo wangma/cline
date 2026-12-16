@@ -236,9 +236,24 @@ export type WebviewHubState = {
 	lastWorkspaceRoot?: string;
 };
 
+export type WebviewFsListEntry = {
+	name: string;
+	isDir: boolean;
+	path: string;
+};
+
+export type WebviewFsListResult = {
+	path: string;
+	parent: string | null;
+	roots: string[];
+	entries: WebviewFsListEntry[];
+	truncated: boolean;
+};
+
 export type WebviewInboundMessage =
 	| { type: "ready" }
 	| { type: "restart_hub" }
+	| { type: "fs.list"; requestId: string; path?: string }
 	| {
 			type: "desktopCommand";
 			id: string;
@@ -357,4 +372,17 @@ export type WebviewOutboundMessage =
 			forkedFromSessionId: string;
 			newSessionId: string;
 	  }
-	| { type: "fork_error"; text: string };
+	| { type: "fork_error"; text: string }
+	| {
+			type: "fs.list.result";
+			requestId: string;
+			ok: true;
+			result: WebviewFsListResult;
+	  }
+	| {
+			type: "fs.list.result";
+			requestId: string;
+			ok: false;
+			error: string;
+			code?: string;
+	  };

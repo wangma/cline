@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isPublicBrowserRoute } from "../server";
 import {
 	allowedBrowserHosts,
 	allowedBrowserOrigins,
@@ -154,6 +155,13 @@ describe("requiresBrowserRequestAuth", () => {
 				new URL("http://127.0.0.1:8787/future-api"),
 				publicRoute,
 			),
+		).toBe(true);
+	});
+
+	it("requires browser auth for GET /api/fs/list", () => {
+		const url = new URL("http://127.0.0.1:8787/api/fs/list?path=/tmp");
+		expect(
+			requiresBrowserRequestAuth(new Request(url), url, isPublicBrowserRoute),
 		).toBe(true);
 	});
 

@@ -55,6 +55,7 @@ Environment variables:
 | `PUBLIC_URL` | `http://<HOST>:<PORT>` (`127.0.0.1` when binding `0.0.0.0`) | URL printed for humans to open/copy. Set this to your LAN URL or tunnel URL. |
 | `ROOM_SECRET` | unset | Shared invite secret required for browser WebSocket connections when `HOST` is non-local. |
 | `WORKSPACE_ROOT` | current directory | Workspace passed to the hub on startup. |
+| `CLINE_HUB_BROWSE_ROOTS` | `WORKSPACE_ROOT` | `path.delimiter`-separated absolute roots the mobile workspace browser may list (read-only, capped at 500 entries). Requests outside these roots are rejected with `403`. |
 | `CLINE_PROVIDER` | unset | Fallback provider id when no recent session is available to copy from. |
 | `CLINE_MODEL` | unset | Fallback model id when no recent session is available to copy from. |
 

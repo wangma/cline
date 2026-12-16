@@ -6,6 +6,7 @@ import {
 } from "./server/approvals";
 import { isAuthorizedBrowserToDesktopRequest } from "./server/browser-auth";
 import {
+	allowedBrowseRoots,
 	browserConfig,
 	host,
 	inviteUrl,
@@ -13,8 +14,14 @@ import {
 	publicUrl,
 	roomSecret,
 	webviewDistDir,
+	workspaceRoot,
 } from "./server/deps";
 import { handleDesktopCommand } from "./server/desktop-commands";
+import {
+	listWorkspaceDirectory,
+	WorkspaceBrowseError,
+	workspaceBrowseHttpStatus,
+} from "./server/fs-browse";
 import {
 	createJsonResponse,
 	isWebviewRoute,
@@ -75,7 +82,7 @@ function isPublicStaticAssetPath(pathname: string): boolean {
 	return pathname.startsWith("/assets/") || PUBLIC_BROWSER_PATHS.has(pathname);
 }
 
-function isPublicBrowserRoute(_req: Request, url: URL): boolean {
+export function isPublicBrowserRoute(_req: Request, url: URL): boolean {
 	return isWebviewRoute(url.pathname) || isPublicStaticAssetPath(url.pathname);
 }
 
@@ -119,6 +126,27 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 			if (url.pathname === "/health") {
 				await syncHubHealth(ctx);
 				return createJsonResponse(hubStatusPayload(ctx));
+			}
+			if (url.pathname === "/api/fs/list") {
+				if (req.method !== "GET" && req.method !== "HEAD") {
+					return createJsonResponse({ error: "method_not_allowed" }, 405);
+				}
+				try {
+					const result = await listWorkspaceDirectory(
+						url.searchParams.get("path") ?? undefined,
+						{ allowedRoots: allowedBrowseRoots, defaultPath: workspaceRoot },
+					);
+					return createJsonResponse(result);
+				} catch (error) {
+					return createJsonResponse(
+						{
+							error: error instanceof Error ? error.message : String(error),
+							code:
+								error instanceof WorkspaceBrowseError ? error.code : "io_error",
+						},
+						workspaceBrowseHttpStatus(error),
+					);
+				}
 			}
 			if (url.pathname === "/browser") {
 				const displayName = `Browser ${Math.random().toString(36).slice(2, 6)}`;
@@ -179,6 +207,30 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 								id: frame.id,
 								ok: false,
 								error: error instanceof Error ? error.message : String(error),
+							});
+						}
+					} else if (frame.type === "fs.list") {
+						try {
+							const result = await listWorkspaceDirectory(frame.path, {
+								allowedRoots: allowedBrowseRoots,
+								defaultPath: workspaceRoot,
+							});
+							ctx.send(peer, {
+								type: "fs.list.result",
+								requestId: frame.requestId,
+								ok: true,
+								result,
+							});
+						} catch (error) {
+							ctx.send(peer, {
+								type: "fs.list.result",
+								requestId: frame.requestId,
+								ok: false,
+								error: error instanceof Error ? error.message : String(error),
+								code:
+									error instanceof WorkspaceBrowseError
+										? error.code
+										: "io_error",
 							});
 						}
 					} else if (frame.type === "ready") {

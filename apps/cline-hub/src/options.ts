@@ -1,4 +1,5 @@
 import { isIP } from "node:net";
+import { delimiter, resolve } from "node:path";
 
 export interface ClineHubServerOptions {
 	host: string;
@@ -6,11 +7,29 @@ export interface ClineHubServerOptions {
 	publicUrl: string;
 	roomSecret?: string;
 	workspaceRoot: string;
+	/** Absolute roots that mobile clients may browse and pick as a workspace. */
+	allowedBrowseRoots: string[];
 }
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;
 const DASHBOARD_PORT_ENV = "CLINE_HUB_DASHBOARD_PORT";
+const BROWSE_ROOTS_ENV = "CLINE_HUB_BROWSE_ROOTS";
+
+function normalizeBrowseRoots(
+	value: string | undefined,
+	workspaceRoot: string,
+): string[] {
+	const raw = value?.trim();
+	const roots = raw
+		? raw
+				.split(delimiter)
+				.map((root) => root.trim())
+				.filter(Boolean)
+		: [workspaceRoot];
+	const normalized = roots.map((root) => resolve(root));
+	return [...new Set(normalized)];
+}
 
 function parsePort(value: string | undefined): number {
 	if (!value?.trim()) return DEFAULT_PORT;
@@ -87,6 +106,10 @@ export function resolveClineHubServerOptions(
 		publicUrl,
 		roomSecret,
 		workspaceRoot: env.WORKSPACE_ROOT?.trim() || process.cwd(),
+		allowedBrowseRoots: normalizeBrowseRoots(
+			env[BROWSE_ROOTS_ENV],
+			env.WORKSPACE_ROOT?.trim() || process.cwd(),
+		),
 	};
 }
 
