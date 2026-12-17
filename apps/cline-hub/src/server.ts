@@ -4,6 +4,11 @@ import {
 	handleToolApprovalResponse,
 	rejectOrphanedApprovals,
 } from "./server/approvals";
+import {
+	cleanupSnapshots,
+	listWorkspaceSnapshots,
+	resolveBackupDir,
+} from "./server/backups";
 import { isAuthorizedBrowserToDesktopRequest } from "./server/browser-auth";
 import {
 	allowedBrowseRoots,
@@ -282,6 +287,47 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 								error: error instanceof Error ? error.message : String(error),
 								code:
 									error instanceof WorkspaceBrowseError ? error.code : "io_error",
+							});
+						}
+					} else if (frame.type === "backups.list") {
+						try {
+							const backupDir = resolveBackupDir();
+							const snapshots = await listWorkspaceSnapshots(backupDir);
+							ctx.send(peer, {
+								type: "backups.list.result",
+								requestId: frame.requestId,
+								ok: true,
+								result: { backupDir, snapshots },
+							});
+						} catch (error) {
+							ctx.send(peer, {
+								type: "backups.list.result",
+								requestId: frame.requestId,
+								ok: false,
+								error: error instanceof Error ? error.message : String(error),
+								code: "io_error",
+							});
+						}
+					} else if (frame.type === "backups.cleanup") {
+						try {
+							const result = await cleanupSnapshots({
+								backupDir: resolveBackupDir(),
+								sessionId: typeof frame.sessionId === "string" ? frame.sessionId : undefined,
+								all: frame.all === true,
+							});
+							ctx.send(peer, {
+								type: "backups.cleanup.result",
+								requestId: frame.requestId,
+								ok: true,
+								result,
+							});
+						} catch (error) {
+							ctx.send(peer, {
+								type: "backups.cleanup.result",
+								requestId: frame.requestId,
+								ok: false,
+								error: error instanceof Error ? error.message : String(error),
+								code: "io_error",
 							});
 						}
 					} else if (frame.type === "ready") {

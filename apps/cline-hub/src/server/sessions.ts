@@ -11,6 +11,14 @@ import {
 	parseApprovalMode,
 } from "./approval-policy";
 import { rejectPendingApprovalsForSession } from "./approvals";
+import {
+	type BackupSnapshotInfo,
+	cleanupSnapshots,
+	createWorkspaceSnapshot,
+	discardSnapshot,
+	renameSnapshotForSession,
+	resolveBackupDir,
+} from "./backups";
 import { providerSettingsManager, workspaceRoot } from "./deps";
 import {
 	loadProviders,
@@ -237,19 +245,75 @@ export async function createSession(
 			throw new Error(`Invalid approval mode: ${String(config.approvalMode)}`);
 		}
 	}
-	const result = await ctx.cline.start(
-		buildSessionStartInput(context, {
-			mode,
-			systemPrompt: config?.systemPrompt,
-			maxIterations: config?.maxIterations,
-			reasonLevel: config?.reasonLevel,
-			enableTools: config?.enableTools,
-			enableSpawn: config?.enableSpawn,
-			enableTeams: config?.enableTeams,
-			autoApproveTools: config?.autoApproveTools,
-			approvalMode,
-		}),
-	);
+
+	// MVD G6/D10: snapshot the workspace before the task starts. Backup failure
+	// never blocks the task; it is reported as a backup_failed event instead.
+	const backupStartedAt = Date.now();
+	let snapshot: BackupSnapshotInfo | null = null;
+	let backupError: string | null = null;
+	try {
+		const backupDir = resolveBackupDir();
+		await cleanupSnapshots({ backupDir });
+		snapshot = await createWorkspaceSnapshot(context.workspaceRoot, {
+			backupDir,
+			now: new Date(backupStartedAt),
+		});
+	} catch (error) {
+		backupError = error instanceof Error ? error.message : String(error);
+		console.warn(`[backups] pre-task snapshot failed: ${backupError}`);
+	}
+
+	let result: Awaited<ReturnType<typeof ctx.cline.start>>;
+	try {
+		result = await ctx.cline.start(
+			buildSessionStartInput(context, {
+				mode,
+				systemPrompt: config?.systemPrompt,
+				maxIterations: config?.maxIterations,
+				reasonLevel: config?.reasonLevel,
+				enableTools: config?.enableTools,
+				enableSpawn: config?.enableSpawn,
+				enableTeams: config?.enableTeams,
+				autoApproveTools: config?.autoApproveTools,
+				approvalMode,
+			}),
+		);
+	} catch (error) {
+		if (snapshot) await discardSnapshot(snapshot).catch(() => {});
+		throw error;
+	}
+
+	if (snapshot) {
+		try {
+			snapshot = await renameSnapshotForSession(snapshot, result.sessionId);
+		} catch (error) {
+			console.warn(
+				`[backups] could not rename snapshot for ${result.sessionId}: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		}
+	}
+	const backupDurationMs = Date.now() - backupStartedAt;
+	if (snapshot) {
+		ctx.broadcast({
+			type: "backup_event",
+			event: "backup_created",
+			sessionId: result.sessionId,
+			archivePath: snapshot.archivePath,
+			sha256Prefix: snapshot.sha256.slice(0, 16),
+			bytes: snapshot.bytes,
+			durationMs: backupDurationMs,
+		});
+	} else if (backupError) {
+		ctx.broadcast({
+			type: "backup_event",
+			event: "backup_failed",
+			sessionId: result.sessionId,
+			error: backupError,
+			durationMs: backupDurationMs,
+		});
+	}
 	peer.selectedSessionId = result.sessionId;
 	const trackedMode =
 		approvalMode ??

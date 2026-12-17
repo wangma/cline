@@ -276,6 +276,15 @@ export type WebviewFsWriteResult = {
 	modifiedAt: string;
 };
 
+export type WebviewBackupSnapshot = {
+	sessionId: string | null;
+	workspaceRoot: string;
+	archivePath: string;
+	sha256: string;
+	bytes: number;
+	createdAt: string;
+};
+
 export type WebviewInboundMessage =
 	| { type: "ready" }
 	| { type: "restart_hub" }
@@ -288,6 +297,8 @@ export type WebviewInboundMessage =
 			content: string;
 			overwrite?: boolean;
 	  }
+	| { type: "backups.list"; requestId: string }
+	| { type: "backups.cleanup"; requestId: string; sessionId?: string; all?: boolean }
 	| {
 			type: "desktopCommand";
 			id: string;
@@ -445,4 +456,47 @@ export type WebviewOutboundMessage =
 			ok: false;
 			error: string;
 			code?: string;
+	  }
+	| {
+			type: "backups.list.result";
+			requestId: string;
+			ok: true;
+			result: { backupDir: string; snapshots: WebviewBackupSnapshot[] };
+	  }
+	| {
+			type: "backups.list.result";
+			requestId: string;
+			ok: false;
+			error: string;
+			code?: string;
+	  }
+	| {
+			type: "backups.cleanup.result";
+			requestId: string;
+			ok: true;
+			result: {
+				removed: Array<{
+					archivePath: string;
+					sessionId: string | null;
+					reason: string;
+				}>;
+				keptBytes: number;
+			};
+	  }
+	| {
+			type: "backups.cleanup.result";
+			requestId: string;
+			ok: false;
+			error: string;
+			code?: string;
+	  }
+	| {
+			type: "backup_event";
+			event: "backup_created" | "backup_failed";
+			sessionId?: string | null;
+			archivePath?: string;
+			sha256Prefix?: string;
+			bytes?: number;
+			durationMs?: number;
+			error?: string;
 	  };
