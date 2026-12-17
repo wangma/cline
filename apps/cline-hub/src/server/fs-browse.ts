@@ -6,7 +6,11 @@ export type WorkspaceBrowseErrorCode =
 	| "forbidden"
 	| "not_found"
 	| "not_a_directory"
+	| "not_a_file"
 	| "permission_denied"
+	| "too_large"
+	| "not_text"
+	| "already_exists"
 	| "io_error";
 
 export class WorkspaceBrowseError extends Error {
@@ -51,13 +55,16 @@ async function realRoot(root: string): Promise<string | null> {
 	}
 }
 
-function mapFsError(error: unknown): WorkspaceBrowseError {
+export function mapWorkspaceFsError(
+	error: unknown,
+	notFoundMessage = "Folder does not exist.",
+): WorkspaceBrowseError {
 	const code =
 		error && typeof error === "object" && "code" in error
 			? String((error as { code?: unknown }).code)
 			: "";
 	if (code === "ENOENT" || code === "ENOTDIR") {
-		return new WorkspaceBrowseError("not_found", "Folder does not exist.");
+		return new WorkspaceBrowseError("not_found", notFoundMessage);
 	}
 	if (code === "EACCES" || code === "EPERM") {
 		return new WorkspaceBrowseError("permission_denied", "Permission denied.");
@@ -122,7 +129,7 @@ export async function listWorkspaceDirectory(
 	try {
 		realTarget = await fs.realpath(lexicalTarget);
 	} catch (error) {
-		throw mapFsError(error);
+		throw mapWorkspaceFsError(error);
 	}
 	if (!realRoots.some((root) => isInside(root, realTarget))) {
 		throw new WorkspaceBrowseError(
@@ -135,7 +142,7 @@ export async function listWorkspaceDirectory(
 	try {
 		stat = await fs.stat(realTarget);
 	} catch (error) {
-		throw mapFsError(error);
+		throw mapWorkspaceFsError(error);
 	}
 	if (!stat.isDirectory()) {
 		throw new WorkspaceBrowseError(
@@ -148,7 +155,7 @@ export async function listWorkspaceDirectory(
 	try {
 		dirents = await fs.readdir(realTarget, { withFileTypes: true });
 	} catch (error) {
-		throw mapFsError(error);
+		throw mapWorkspaceFsError(error);
 	}
 
 	const entries: WorkspaceListEntry[] = [];
@@ -199,8 +206,15 @@ export function workspaceBrowseHttpStatus(error: unknown): number {
 				return 403;
 			case "not_found":
 				return 404;
+			case "already_exists":
+				return 409;
+			case "too_large":
+				return 413;
+			case "not_text":
+				return 415;
 			case "invalid_path":
 			case "not_a_directory":
+			case "not_a_file":
 				return 400;
 			default:
 				return 500;

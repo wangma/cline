@@ -23,6 +23,10 @@ import {
 	workspaceBrowseHttpStatus,
 } from "./server/fs-browse";
 import {
+	readWorkspaceTextFile,
+	writeWorkspaceTextFile,
+} from "./server/fs-text";
+import {
 	createJsonResponse,
 	isWebviewRoute,
 	WebviewAssets,
@@ -231,6 +235,53 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 									error instanceof WorkspaceBrowseError
 										? error.code
 										: "io_error",
+							});
+						}
+					} else if (frame.type === "fs.read") {
+						try {
+							const result = await readWorkspaceTextFile(frame.path, {
+								allowedRoots: allowedBrowseRoots,
+							});
+							ctx.send(peer, {
+								type: "fs.read.result",
+								requestId: frame.requestId,
+								ok: true,
+								result,
+							});
+						} catch (error) {
+							ctx.send(peer, {
+								type: "fs.read.result",
+								requestId: frame.requestId,
+								ok: false,
+								error: error instanceof Error ? error.message : String(error),
+								code:
+									error instanceof WorkspaceBrowseError ? error.code : "io_error",
+							});
+						}
+					} else if (frame.type === "fs.write") {
+						try {
+							const result = await writeWorkspaceTextFile(
+								frame.path,
+								frame.content,
+								{
+									allowedRoots: allowedBrowseRoots,
+									overwrite: frame.overwrite,
+								},
+							);
+							ctx.send(peer, {
+								type: "fs.write.result",
+								requestId: frame.requestId,
+								ok: true,
+								result,
+							});
+						} catch (error) {
+							ctx.send(peer, {
+								type: "fs.write.result",
+								requestId: frame.requestId,
+								ok: false,
+								error: error instanceof Error ? error.message : String(error),
+								code:
+									error instanceof WorkspaceBrowseError ? error.code : "io_error",
 							});
 						}
 					} else if (frame.type === "ready") {

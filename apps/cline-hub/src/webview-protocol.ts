@@ -257,10 +257,34 @@ export type WebviewFsListResult = {
 	truncated: boolean;
 };
 
+export type WebviewFsReadResult = {
+	path: string;
+	name: string;
+	size: number;
+	modifiedAt: string;
+	content: string;
+};
+
+export type WebviewFsWriteResult = {
+	path: string;
+	name: string;
+	size: number;
+	created: boolean;
+	modifiedAt: string;
+};
+
 export type WebviewInboundMessage =
 	| { type: "ready" }
 	| { type: "restart_hub" }
 	| { type: "fs.list"; requestId: string; path?: string }
+	| { type: "fs.read"; requestId: string; path: string }
+	| {
+			type: "fs.write";
+			requestId: string;
+			path: string;
+			content: string;
+			overwrite?: boolean;
+	  }
 	| {
 			type: "desktopCommand";
 			id: string;
@@ -388,6 +412,32 @@ export type WebviewOutboundMessage =
 	  }
 	| {
 			type: "fs.list.result";
+			requestId: string;
+			ok: false;
+			error: string;
+			code?: string;
+	  }
+	| {
+			type: "fs.read.result";
+			requestId: string;
+			ok: true;
+			result: WebviewFsReadResult;
+	  }
+	| {
+			type: "fs.read.result";
+			requestId: string;
+			ok: false;
+			error: string;
+			code?: string;
+	  }
+	| {
+			type: "fs.write.result";
+			requestId: string;
+			ok: true;
+			result: WebviewFsWriteResult;
+	  }
+	| {
+			type: "fs.write.result";
 			requestId: string;
 			ok: false;
 			error: string;
