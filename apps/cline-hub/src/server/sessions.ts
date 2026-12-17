@@ -6,6 +6,10 @@ import {
 } from "@cline/core";
 import type { MessageWithMetadata } from "@cline/llms";
 import type { WebviewConfig, WebviewReasonLevel } from "../webview-protocol";
+import {
+	type ApprovalMode,
+	parseApprovalMode,
+} from "./approval-policy";
 import { rejectPendingApprovalsForSession } from "./approvals";
 import { providerSettingsManager, workspaceRoot } from "./deps";
 import {
@@ -86,6 +90,7 @@ function buildSessionStartInput(
 		enableSpawn?: boolean;
 		enableTeams?: boolean;
 		autoApproveTools?: boolean;
+		approvalMode?: ApprovalMode;
 		teamName?: string;
 		source?: SessionSource;
 		sessionMetadata?: Record<string, unknown>;
@@ -94,6 +99,15 @@ function buildSessionStartInput(
 ): ClineCoreStartInput {
 	const mode = options?.mode === "plan" ? "plan" : "act";
 	const reasoningOptions = toRuntimeReasoningOptions(options?.reasonLevel);
+	// Any explicit approval mode (including "manual") must keep the SDK
+	// autoApprove policy off so the Hub's approval callback sees every tool.
+	// Only the legacy `autoApproveTools` path may opt into SDK-level approve.
+	const approvalMode =
+		options?.approvalMode === undefined
+			? undefined
+			: parseApprovalMode(options.approvalMode);
+	const autoApproveTools =
+		approvalMode === undefined ? options?.autoApproveTools : false;
 	return {
 		source: options?.source ?? SessionSource.WEB,
 		interactive: true,
@@ -120,14 +134,15 @@ function buildSessionStartInput(
 			systemPrompt: options?.systemPrompt,
 			maxIterations: options?.maxIterations,
 			reasonLevel: options?.reasonLevel,
-			autoApproveTools: options?.autoApproveTools,
+			autoApproveTools,
+			...(approvalMode ? { approvalMode } : {}),
 			...(options?.sessionMetadata ?? {}),
 		},
 		...(options?.initialMessages
 			? { initialMessages: options.initialMessages }
 			: {}),
 		toolPolicies:
-			options?.autoApproveTools === false
+			autoApproveTools === false
 				? { "*": { autoApprove: false } }
 				: { "*": { autoApprove: true } },
 	};
@@ -160,6 +175,7 @@ function buildStartInputFromSession(
 			enableTools: session.enableTools,
 			enableSpawn: session.enableSpawn,
 			enableTeams: session.enableTeams,
+			approvalMode: parseApprovalMode(metadata.approvalMode),
 			autoApproveTools:
 				typeof metadata.autoApproveTools === "boolean"
 					? metadata.autoApproveTools
@@ -214,6 +230,13 @@ export async function createSession(
 	if (!ctx.cline) throw new Error("Hub is not connected.");
 	const context = resolveLaunchContext(ctx, config);
 	const mode = config?.mode === "plan" ? "plan" : "act";
+	let approvalMode: ApprovalMode | undefined;
+	if (config?.approvalMode !== undefined) {
+		approvalMode = parseApprovalMode(config.approvalMode);
+		if (!approvalMode) {
+			throw new Error(`Invalid approval mode: ${String(config.approvalMode)}`);
+		}
+	}
 	const result = await ctx.cline.start(
 		buildSessionStartInput(context, {
 			mode,
@@ -224,9 +247,13 @@ export async function createSession(
 			enableSpawn: config?.enableSpawn,
 			enableTeams: config?.enableTeams,
 			autoApproveTools: config?.autoApproveTools,
+			approvalMode,
 		}),
 	);
 	peer.selectedSessionId = result.sessionId;
+	const trackedMode =
+		approvalMode ??
+		(config?.autoApproveTools === false ? "manual" : undefined);
 	ctx.sessions.set(result.sessionId, {
 		sessionId: result.sessionId,
 		status: "running",
@@ -241,6 +268,7 @@ export async function createSession(
 		prompt,
 		agentCount: 1,
 		participantCount: 1,
+		...(trackedMode ? { approvalMode: trackedMode } : {}),
 	});
 	const tracked = ctx.sessions.get(result.sessionId);
 	ctx.send(peer, { type: "session_started", sessionId: result.sessionId });

@@ -10,6 +10,7 @@ A browser dashboard for the local Cline hub. Open it to see who's connected, wha
 - start a new session from an initial prompt — workspace/provider/model are reused from the most recent session, or `CLINE_PROVIDER` / `CLINE_MODEL` env vars
 - send messages to the selected session and watch chunks stream back
 - **Restart Hub** button: gracefully stops the local detached hub and respawns a fresh one
+- per-session approval modes (`manual`, `non-command`, `safe-commands`, `all-except-risky`) evaluated in the Hub approval callback
 - optional LAN/tunnel exposure gated by a shared `ROOM_SECRET`
 
 The dashboard registers two clients with the hub: a `cline-hub-server` (via `ClineCore`) for driving sessions and a `cline-hub-server` (via `HubUIClient`) for the admin view.
@@ -66,6 +67,17 @@ Validate option parsing without starting a server:
 ```bash
 bun run smoke:options
 ```
+
+## Approval modes
+
+`send.config.approvalMode` can be set when creating a session (the mobile bridge sends it; omitted means the legacy `autoApproveTools` behavior). The mode is persisted in `sessionMetadata.approvalMode` and applied in the Hub's approval callback:
+
+- `manual`: every tool approval is forwarded to the attached webview peer (unchanged behavior).
+- `non-command`: non-`run_commands` tools are auto-approved; `run_commands` still asks.
+- `safe-commands`: non-command tools and simple read-only shell commands (no pipes/redirection/chaining/expansions; `ls`, `cat`, `grep`, `git status`, `find` without action flags, etc.) are auto-approved; everything else asks.
+- `all-except-risky`: non-command tools and ordinary simple commands are auto-approved; destructive commands (`rm`, `mv`, `chmod`, `dd`, `git clean/reset --hard/force-push`, service/system/package commands, inline interpreter code, etc.) and complex shell syntax ask.
+
+Any explicit mode keeps the SDK's `toolPolicies` at `autoApprove:false` so the approval callback sees every tool; auto-approved calls are logged (`[approval-policy] auto-approved ...`) and recorded in the Hub event list, and they succeed even when the phone is offline. The classifier is a conservative string/token filter, not a sandbox: scripts and package scripts can still execute arbitrary code in `all-except-risky`, and complex shell syntax always falls back to asking. Fork/restore inherit the source session's mode metadata.
 
 ## LAN usage
 

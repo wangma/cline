@@ -72,6 +72,12 @@ export type WebviewChatMessage = Omit<
 	blocks?: WebviewChatMessageBlock[];
 };
 
+export type WebviewApprovalMode =
+	| "manual"
+	| "non-command"
+	| "safe-commands"
+	| "all-except-risky";
+
 export type WebviewConfig = {
 	provider?: string;
 	model?: string;
@@ -83,6 +89,7 @@ export type WebviewConfig = {
 	enableSpawn?: boolean;
 	enableTeams?: boolean;
 	autoApproveTools?: boolean;
+	approvalMode?: WebviewApprovalMode;
 };
 
 export type WebviewChatAttachments = {

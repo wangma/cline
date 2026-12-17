@@ -1,6 +1,7 @@
 import type { SaveProviderSettingsActionRequest } from "@cline/core";
 import type { ToolApprovalResult } from "@cline/shared";
 import type {
+	WebviewApprovalMode,
 	WebviewInboundMessage,
 	WebviewReasonLevel,
 } from "../webview-protocol";
@@ -43,6 +44,7 @@ export type TrackedSession = {
 	totalCost?: number;
 	agentCount: number;
 	participantCount: number;
+	approvalMode?: WebviewApprovalMode;
 };
 
 export type SessionContext = {

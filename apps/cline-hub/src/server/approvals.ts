@@ -1,7 +1,35 @@
 import type { ToolApprovalRequest, ToolApprovalResult } from "@cline/shared";
 import type { WebviewInboundMessage } from "../webview-protocol";
+import {
+	type ApprovalMode,
+	parseApprovalMode,
+	shouldAutoApproveTool,
+} from "./approval-policy";
 import type { HubContext } from "./state";
 import { broadcastHubState } from "./state-payloads";
+
+async function resolveSessionApprovalMode(
+	ctx: HubContext,
+	sessionId: string,
+): Promise<ApprovalMode> {
+	const tracked = ctx.sessions.get(sessionId);
+	if (tracked?.approvalMode) return tracked.approvalMode;
+	try {
+		const session = await ctx.cline?.get(sessionId);
+		const metadata =
+			session?.metadata && typeof session.metadata === "object"
+				? (session.metadata as Record<string, unknown>)
+				: undefined;
+		const mode = parseApprovalMode(metadata?.approvalMode);
+		if (mode) {
+			if (tracked) tracked.approvalMode = mode;
+			return mode;
+		}
+	} catch {
+		// Best-effort; fall back to manual approval.
+	}
+	return "manual";
+}
 
 function createApprovalId(): string {
 	return `approval-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -58,15 +86,34 @@ export function rejectOrphanedApprovals(ctx: HubContext): void {
 	}
 }
 
-export function requestToolApprovalFromWebview(
+export async function requestToolApprovalFromWebview(
 	ctx: HubContext,
 	request: ToolApprovalRequest,
 ): Promise<ToolApprovalResult> {
+	const mode = await resolveSessionApprovalMode(ctx, request.sessionId);
+	const decision = shouldAutoApproveTool(mode, request.toolName, request.input);
+	if (decision.autoApprove) {
+		// Auto-approve on the PC-side Hub so the session keeps running even when
+		// the phone is offline. The phone only sees the resulting tool events.
+		ctx.pushEvent(
+			"Tool auto-approved",
+			`${request.toolName} auto-approved (${mode})`,
+			"info",
+		);
+		broadcastHubState(ctx);
+		console.info(
+			`[approval-policy] auto-approved ${request.toolName} for session ${request.sessionId} (${mode})`,
+		);
+		return {
+			approved: true,
+			reason: `Auto-approved by Cline Hub (${mode}).`,
+		};
+	}
 	if (!ctx.hasSelectedPeer(request.sessionId)) {
-		return Promise.resolve({
+		return {
 			approved: false,
 			reason: "No Cline Hub webview is attached to this session.",
-		});
+		};
 	}
 
 	const approvalId = createApprovalId();

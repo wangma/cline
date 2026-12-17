@@ -17,6 +17,7 @@ import type {
 } from "../webview-protocol";
 import type { HubContext } from "./state";
 import type { SessionContext, TrackedClient, TrackedSession } from "./types";
+import { parseApprovalMode } from "./approval-policy";
 import {
 	asNumber,
 	asRecord,
@@ -481,6 +482,7 @@ export function trackSession(record: unknown): TrackedSession | undefined {
 		totalCost: asNumber(usage.totalCost) ?? asNumber(metadata.totalCost),
 		agentCount: Math.max(1, participantCount),
 		participantCount,
+		approvalMode: parseApprovalMode(metadata.approvalMode),
 	};
 }
 
