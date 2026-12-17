@@ -241,6 +241,9 @@ export type WebviewHubState = {
 	sessionSummaries: WebviewActionSessionSummary[];
 	events: WebviewHubEvent[];
 	lastWorkspaceRoot?: string;
+	host?: { platform: string; arch: string; hostname: string };
+	versions?: { hub: string; bridge: string; core: string };
+	service?: { autostart: boolean | null; manager: string };
 };
 
 export type WebviewFsListEntry = {
