@@ -246,8 +246,9 @@ export async function createSession(
 		}
 	}
 
-	// MVD G6/D10: snapshot the workspace before the task starts. Backup failure
-	// never blocks the task; it is reported as a backup_failed event instead.
+	// MVD G6/D10: snapshot the workspace before the task starts. The snapshot
+	// runs asynchronously with size/time limits; failures are reported as a
+	// backup_failed event and never block the task indefinitely.
 	const backupStartedAt = Date.now();
 	let snapshot: BackupSnapshotInfo | null = null;
 	let backupError: string | null = null;

@@ -3,12 +3,18 @@ import { createReadStream } from "node:fs";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 
 /** Temporary pre-task snapshots live under the OS temp dir unless overridden. */
 export const DEFAULT_BACKUP_DIR_NAME = "cline-pre-task-backups";
 export const MAX_BACKUP_AGE_MS = 24 * 60 * 60 * 1000;
 export const MAX_BACKUP_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+/**
+ * Hard limits for one snapshot so a huge workspace cannot fill the backup
+ * filesystem or stall session creation (the bridge waits 30s for session.create).
+ */
+export const MAX_BACKUP_SNAPSHOT_BYTES = 512 * 1024 * 1024;
+export const MAX_BACKUP_SNAPSHOT_MS = 15_000;
 
 /** Directories/patterns never copied into a pre-task snapshot. */
 export const BACKUP_EXCLUDES = [
@@ -67,6 +73,106 @@ function hashFile(filePath: string): Promise<string> {
 	});
 }
 
+function runTarSnapshot(
+	args: string[],
+	options: { archivePath: string; maxBytes: number; timeoutMs: number },
+): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const child = spawn("tar", args, { stdio: ["ignore", "ignore", "pipe"] });
+		let stderr = "";
+		let settled = false;
+		let stopReason: string | null = null;
+		let timeout: NodeJS.Timeout | null = null;
+		let poll: NodeJS.Timeout | null = null;
+		let forceKill: NodeJS.Timeout | null = null;
+
+		const clearTimers = () => {
+			if (timeout) clearTimeout(timeout);
+			if (poll) clearInterval(poll);
+			if (forceKill) clearTimeout(forceKill);
+			timeout = null;
+			poll = null;
+			forceKill = null;
+		};
+
+		const stop = (reason: string) => {
+			if (settled || stopReason) return;
+			stopReason = reason;
+			if (poll) {
+				clearInterval(poll);
+				poll = null;
+			}
+			if (timeout) {
+				clearTimeout(timeout);
+				timeout = null;
+			}
+			try {
+				child.kill("SIGTERM");
+			} catch {
+				// Child may already be gone.
+			}
+			forceKill = setTimeout(() => {
+				try {
+					child.kill("SIGKILL");
+				} catch {
+					// Child may already be gone.
+				}
+			}, 2000);
+			forceKill.unref?.();
+		};
+
+		child.stderr?.on("data", (chunk) => {
+			if (stderr.length < 400) stderr += String(chunk);
+		});
+		child.on("error", (error) => {
+			if (settled) return;
+			settled = true;
+			clearTimers();
+			reject(new Error(`tar failed to start: ${error.message}`));
+		});
+		child.on("close", (code, signal) => {
+			if (settled) return;
+			settled = true;
+			clearTimers();
+			if (stopReason) {
+				reject(new Error(stopReason));
+				return;
+			}
+			if (code !== 0) {
+				const detail = stderr.trim().slice(0, 200);
+				const suffix = signal ? ` (${signal})` : "";
+				reject(
+					new Error(
+						`tar exited with ${code}${suffix}${detail ? `: ${detail}` : ""}`,
+					),
+				);
+				return;
+			}
+			resolve();
+		});
+
+		timeout = setTimeout(() => {
+			stop(`snapshot timed out after ${options.timeoutMs}ms`);
+		}, options.timeoutMs);
+		timeout.unref?.();
+		poll = setInterval(() => {
+			void fs
+				.stat(options.archivePath)
+				.then((stat) => {
+					if (stat.size > options.maxBytes) {
+						stop(
+							`snapshot exceeded ${options.maxBytes} bytes (current ${stat.size} bytes)`,
+						);
+					}
+				})
+				.catch(() => {
+					// Archive is not created yet; keep polling.
+				});
+		}, 250);
+		poll.unref?.();
+	});
+}
+
 async function removeSnapshotFiles(record: BackupSnapshotInfo): Promise<void> {
 	await Promise.all([
 		fs.rm(record.archivePath, { force: true }),
@@ -86,10 +192,14 @@ export async function createWorkspaceSnapshot(
 		deviceId?: string | null;
 		backupDir?: string;
 		now?: Date;
+		maxBytes?: number;
+		timeoutMs?: number;
 	} = {},
 ): Promise<BackupSnapshotInfo> {
 	const backupDir = options.backupDir ?? resolveBackupDir();
 	const now = options.now ?? new Date();
+	const maxBytes = options.maxBytes ?? MAX_BACKUP_SNAPSHOT_BYTES;
+	const timeoutMs = options.timeoutMs ?? MAX_BACKUP_SNAPSHOT_MS;
 	const stamp = now.toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
 	const bucket = options.deviceId?.trim() || workspaceKey(workspaceRoot);
 	const dir = path.join(backupDir, safePart(bucket));
@@ -104,16 +214,20 @@ export async function createWorkspaceSnapshot(
 	const args = ["-czf", archivePath, "-C", workspaceRoot];
 	for (const pattern of BACKUP_EXCLUDES) args.push(`--exclude=${pattern}`);
 	args.push(".");
-	const result = spawnSync("tar", args, { encoding: "utf8" });
-	if (result.error) throw new Error(`tar failed to start: ${result.error.message}`);
-	if (result.status !== 0) {
+	let bytes: number;
+	try {
+		await runTarSnapshot(args, { archivePath, maxBytes, timeoutMs });
+		const stat = await fs.stat(archivePath);
+		if (stat.size > maxBytes) {
+			throw new Error(`snapshot exceeded ${maxBytes} bytes (final ${stat.size} bytes)`);
+		}
+		bytes = stat.size;
+	} catch (error) {
 		await fs.rm(archivePath, { force: true }).catch(() => {});
-		const detail = String(result.stderr ?? "").trim().slice(0, 200);
-		throw new Error(`tar exited with ${result.status}${detail ? `: ${detail}` : ""}`);
+		throw error;
 	}
 
 	const sha256 = await hashFile(archivePath);
-	const stat = await fs.stat(archivePath);
 	const sha256Path = `${archivePath}.sha256`;
 	const manifestPath = archivePath.replace(/\.tar\.gz$/, ".json");
 	const record: BackupSnapshotInfo = {
@@ -123,7 +237,7 @@ export async function createWorkspaceSnapshot(
 		sha256Path,
 		manifestPath,
 		sha256,
-		bytes: stat.size,
+		bytes,
 		createdAt: now.toISOString(),
 		excluded: [...BACKUP_EXCLUDES],
 	};

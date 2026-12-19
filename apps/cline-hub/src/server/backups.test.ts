@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -164,5 +164,36 @@ describe("pre-task workspace snapshots", () => {
 			createWorkspaceSnapshot(path.join(tempRoot, "missing"), { backupDir }),
 		).rejects.toThrow(/does not exist/);
 		expect(await listWorkspaceSnapshots(path.join(tempRoot, "nope"))).toEqual([]);
+	});
+
+	it("aborts an oversized snapshot and removes the partial archive", async () => {
+		await fs.writeFile(
+			path.join(workspace, "large.bin"),
+			randomBytes(2 * 1024 * 1024),
+		);
+		await expect(
+			createWorkspaceSnapshot(workspace, {
+				backupDir,
+				maxBytes: 64 * 1024,
+				timeoutMs: 10_000,
+			}),
+		).rejects.toThrow(/exceeded/);
+		expect(await listWorkspaceSnapshots(backupDir)).toEqual([]);
+		const buckets = await fs.readdir(backupDir);
+		expect(buckets).toHaveLength(1);
+		expect(await fs.readdir(path.join(backupDir, buckets[0]))).toEqual([]);
+	});
+
+	it("aborts a snapshot that exceeds the timeout and removes the partial archive", async () => {
+		await expect(
+			createWorkspaceSnapshot(workspace, {
+				backupDir,
+				timeoutMs: 1,
+			}),
+		).rejects.toThrow(/timed out/);
+		expect(await listWorkspaceSnapshots(backupDir)).toEqual([]);
+		const buckets = await fs.readdir(backupDir);
+		expect(buckets).toHaveLength(1);
+		expect(await fs.readdir(path.join(backupDir, buckets[0]))).toEqual([]);
 	});
 });
