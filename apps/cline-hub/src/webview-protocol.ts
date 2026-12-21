@@ -122,6 +122,7 @@ export type WebviewSessionSummary = {
 	source?: string;
 	providerId?: string;
 	model?: string;
+	mode?: "act" | "plan";
 	workspaceRoot?: string;
 	createdAt?: number;
 	updatedAt?: number;
@@ -208,6 +209,7 @@ export type WebviewActionSessionSummary = {
 	workspaceName: string;
 	cwd?: string;
 	model?: string;
+	mode?: "act" | "plan";
 	provider?: string;
 	createdAt: number;
 	updatedAt: number;
@@ -336,6 +338,16 @@ export type WebviewInboundMessage =
 			sessionId: string;
 			metadata: Record<string, unknown>;
 	  }
+	| {
+			/**
+			 * Rebuilds the session runtime in the requested plan/act mode while
+			 * keeping the same session id and message history (MVD: in-chat mode
+			 * switch). A running turn is aborted first.
+			 */
+			type: "setSessionMode";
+			sessionId: string;
+			mode: "act" | "plan";
+	  }
 	| { type: "restore"; checkpointRunCount: number }
 	| { type: "forkSession" };
 
@@ -362,11 +374,18 @@ export type WebviewOutboundMessage =
 	  }
 	| { type: "session_started"; sessionId: string }
 	| {
+			type: "session_mode_changed";
+			sessionId: string;
+			mode: "act" | "plan";
+	  }
+	| {
 			type: "session_hydrated";
 			sessionId: string;
 			status?: string;
 			providerId?: string;
 			modelId?: string;
+			mode?: "act" | "plan";
+			approvalMode?: WebviewApprovalMode;
 			messages: WebviewChatMessage[];
 	  }
 	| { type: "assistant_delta"; text: string }

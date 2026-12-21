@@ -462,6 +462,7 @@ export function trackSession(record: unknown): TrackedSession | undefined {
 		cwd: asString(raw.cwd),
 		provider: asString(raw.provider) ?? asString(metadata.provider),
 		model: asString(raw.model) ?? asString(metadata.model),
+		mode: metadata.mode === "plan" ? "plan" : "act",
 		source: asString(raw.source) ?? asString(metadata.source),
 		createdAt,
 		updatedAt:
@@ -497,6 +498,7 @@ export function toActionSessionSummary(
 		workspaceName: basename(session.workspaceRoot || session.cwd),
 		cwd: session.cwd,
 		model: session.model,
+		mode: session.mode,
 		provider: session.provider,
 		createdAt: session.createdAt,
 		updatedAt: session.updatedAt,
@@ -561,6 +563,7 @@ export function toWebviewSessionSummary(
 		source: session.source,
 		providerId: session.provider,
 		model: session.model,
+		mode: session.mode,
 		workspaceRoot: session.workspaceRoot,
 		createdAt: session.createdAt,
 		updatedAt: session.updatedAt,

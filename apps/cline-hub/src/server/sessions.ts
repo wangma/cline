@@ -52,6 +52,37 @@ function asWebviewReasonLevel(value: unknown): WebviewReasonLevel | undefined {
 		: undefined;
 }
 
+// MVD: in-chat plan/act switch support (session runtime rebuild).
+const SESSION_MODE_ABORT_POLL_MS = 250;
+const SESSION_MODE_ABORT_WAIT_MS = 15_000;
+
+function parseSessionMode(value: unknown): "act" | "plan" | undefined {
+	return value === "plan" || value === "act" ? value : undefined;
+}
+
+function sessionModeFromMetadata(
+	metadata: Record<string, unknown>,
+): "act" | "plan" {
+	return metadata.mode === "plan" ? "plan" : "act";
+}
+
+function delay(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForSessionTurnEnd(
+	ctx: HubContext,
+	sessionId: string,
+): Promise<boolean> {
+	const deadline = Date.now() + SESSION_MODE_ABORT_WAIT_MS;
+	while (Date.now() < deadline) {
+		const session = await ctx.cline?.get(sessionId);
+		if (!session || session.status !== "running") return true;
+		await delay(SESSION_MODE_ABORT_POLL_MS);
+	}
+	return false;
+}
+
 export function resolveLaunchContext(
 	ctx: HubContext,
 	override?: Partial<SessionContext> & WebviewConfig,
@@ -90,6 +121,8 @@ export function resolveLaunchContext(
 function buildSessionStartInput(
 	context: SessionContext,
 	options?: {
+		/** Reuse an existing session id (mode-switch runtime rebuild). */
+		sessionId?: string;
 		mode?: "act" | "plan";
 		systemPrompt?: string;
 		maxIterations?: number;
@@ -120,6 +153,7 @@ function buildSessionStartInput(
 		source: options?.source ?? SessionSource.WEB,
 		interactive: true,
 		config: {
+			...(options?.sessionId ? { sessionId: options.sessionId } : {}),
 			workspaceRoot: context.workspaceRoot,
 			cwd: context.cwd,
 			providerId: context.providerId,
@@ -159,6 +193,8 @@ function buildSessionStartInput(
 function buildStartInputFromSession(
 	session: SessionRecord,
 	options?: {
+		sessionId?: string;
+		mode?: "act" | "plan";
 		sessionMetadata?: Record<string, unknown>;
 		initialMessages?: MessageWithMetadata[];
 	},
@@ -167,7 +203,8 @@ function buildStartInputFromSession(
 		session.metadata && typeof session.metadata === "object"
 			? session.metadata
 			: {};
-	const mode = metadata.mode === "plan" ? "plan" : "act";
+	const mode =
+		options?.mode ?? (metadata.mode === "plan" ? "plan" : "act");
 	return buildSessionStartInput(
 		{
 			workspaceRoot: session.workspaceRoot,
@@ -176,6 +213,7 @@ function buildStartInputFromSession(
 			modelId: session.model,
 		},
 		{
+			sessionId: options?.sessionId,
 			mode,
 			systemPrompt: asString(metadata.systemPrompt),
 			maxIterations: asNumber(metadata.maxIterations),
@@ -224,6 +262,8 @@ export async function selectSession(
 		status: tracked?.status,
 		providerId: tracked?.provider,
 		modelId: tracked?.model,
+		mode: tracked?.mode,
+		approvalMode: tracked?.approvalMode,
 		messages: mapHistoryToWebviewMessages(history),
 	});
 }
@@ -372,6 +412,105 @@ export async function sendMessage(
 		mode: config?.mode === "plan" ? "plan" : "act",
 		userImages: attachments?.userImages,
 	});
+}
+
+/**
+ * MVD: switch the plan/act (Cline conversation) mode of an existing session.
+ *
+ * The plan-mode command guard is registered when the session runtime is built,
+ * so a turn-level `mode` on `send` only changes the prompt. Switching reliably
+ * means rebuilding the runtime for the same session id with the new mode and
+ * the existing history as `initialMessages` (mirrors VSCode's
+ * `sdk-mode-coordinator.ts`). A running turn is aborted first.
+ */
+export async function setSessionMode(
+	ctx: HubContext,
+	peer: BrowserPeer,
+	sessionId: string,
+	requestedMode: unknown,
+	syncHubClientsAndSessions: () => Promise<void>,
+): Promise<void> {
+	if (!ctx.cline) throw new Error("Hub is not connected.");
+	const nextMode = parseSessionMode(requestedMode);
+	if (!nextMode) throw new Error(`Invalid session mode: ${String(requestedMode)}`);
+	const targetSessionId = sessionId.trim();
+	if (!targetSessionId) throw new Error("sessionId is required");
+	const session = await ctx.cline.get(targetSessionId);
+	if (!session) throw new Error(`Session ${targetSessionId} was not found.`);
+	const metadata =
+		session.metadata && typeof session.metadata === "object"
+			? (session.metadata as Record<string, unknown>)
+			: {};
+	const previousMode = sessionModeFromMetadata(metadata);
+	if (previousMode === nextMode) {
+		const tracked = ctx.sessions.get(targetSessionId);
+		if (tracked) tracked.mode = nextMode;
+		ctx.send(peer, {
+			type: "session_mode_changed",
+			sessionId: targetSessionId,
+			mode: nextMode,
+		});
+		return;
+	}
+	if (session.status === "running") {
+		rejectPendingApprovalsForSession(
+			ctx,
+			targetSessionId,
+			"Session mode changed before approval was resolved.",
+		);
+		await ctx.cline.abort(targetSessionId);
+		if (!(await waitForSessionTurnEnd(ctx, targetSessionId))) {
+			throw new Error("当前会话本轮仍在运行，请先中止后再切换模式");
+		}
+	}
+	const messages = ctx.cline.readLiveMessages
+		? await ctx.cline.readLiveMessages(targetSessionId)
+		: await ctx.cline.readMessages(targetSessionId);
+	const result = await ctx.cline.start(
+		buildStartInputFromSession(session, {
+			sessionId: targetSessionId,
+			mode: nextMode,
+			initialMessages: messages as MessageWithMetadata[],
+			sessionMetadata: { ...metadata, mode: nextMode },
+		}),
+	);
+	if (result.sessionId !== targetSessionId) {
+		throw new Error(
+			`模式切换未能复用会话 ${targetSessionId}（返回 ${result.sessionId}）`,
+		);
+	}
+	const tracked = ctx.sessions.get(targetSessionId);
+	if (tracked) {
+		tracked.mode = nextMode;
+		tracked.updatedAt = Date.now();
+	}
+	ctx.pushEvent(
+		"Session mode switched",
+		`${targetSessionId}: ${previousMode} → ${nextMode}`,
+		"info",
+	);
+	await syncHubClientsAndSessions();
+	ctx.send(peer, {
+		type: "session_mode_changed",
+		sessionId: targetSessionId,
+		mode: nextMode,
+	});
+	const hydrated = {
+		type: "session_hydrated" as const,
+		sessionId: targetSessionId,
+		status: "idle",
+		providerId: session.provider,
+		modelId: session.model,
+		mode: nextMode,
+		approvalMode: parseApprovalMode(metadata.approvalMode) ?? undefined,
+		messages: mapHistoryToWebviewMessages(messages),
+	};
+	for (const selectedPeer of ctx.peers) {
+		if (selectedPeer !== peer && selectedPeer.selectedSessionId === targetSessionId) {
+			ctx.send(selectedPeer, hydrated);
+		}
+	}
+	broadcastHubState(ctx);
 }
 
 export async function deleteSession(

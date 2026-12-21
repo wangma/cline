@@ -34,6 +34,7 @@ export type TrackedSession = {
 	cwd?: string;
 	provider?: string;
 	model?: string;
+	mode?: "act" | "plan";
 	source?: string;
 	createdAt: number;
 	updatedAt: number;

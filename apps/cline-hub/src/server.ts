@@ -59,6 +59,7 @@ import {
 	restorePeerSession,
 	selectSession,
 	sendMessage,
+	setSessionMode,
 } from "./server/sessions";
 import { HubContext } from "./server/state";
 import { broadcastHubState, hubStatusPayload } from "./server/state-payloads";
@@ -356,6 +357,14 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 						});
 						await syncHubClientsAndSessions(ctx);
 						broadcastHubState(ctx);
+					} else if (frame.type === "setSessionMode") {
+						await setSessionMode(
+							ctx,
+							peer,
+							frame.sessionId,
+							frame.mode,
+							syncClientsAndSessions,
+						);
 					} else if (frame.type === "approval_response") {
 						handleToolApprovalResponse(ctx, frame);
 					} else if (frame.type === "abort") {
