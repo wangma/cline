@@ -111,6 +111,7 @@ describe("classifyCommand", () => {
 			"g++ --version",
 			"python3 --version",
 			"node -v",
+			"pgrep -c cmake",
 			"dpkg -l python3-dev | awk '/^ii/{print $2, $3}'",
 		]) {
 			const result = classifyCommand({ kind: "shell", command }, ctx);

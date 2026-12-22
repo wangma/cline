@@ -3990,6 +3990,8 @@ const SAFE_BUILTINS = new Set([
 	"printenv",
 	"basename",
 	"dirname",
+	"pgrep",
+	"pidof",
 ]);
 
 const VERSION_QUERY_FLAGS = new Set([
