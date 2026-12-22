@@ -5,6 +5,10 @@ import type {
 	WebviewInboundMessage,
 } from "../webview-protocol";
 import {
+	logApprovalActivity,
+	type ActivityLogSessionInfo,
+} from "./activity-log";
+import {
 	type ApprovalMode,
 	extractRunCommands,
 	type ParsedCommand,
@@ -23,7 +27,7 @@ import {
 import { analyzeShell } from "./gateway/shell";
 import type { HubContext } from "./state";
 import { broadcastHubState } from "./state-payloads";
-import type { PendingToolApproval } from "./types";
+import type { PendingApprovalActivity, PendingToolApproval } from "./types";
 
 function commandText(command: ParsedCommand): string {
 	return command.kind === "shell"
@@ -80,6 +84,21 @@ function buildGatewayContext(
 		workspaceRoot,
 		cwd,
 		homeDir: homedir(),
+	};
+}
+
+function buildActivitySession(
+	ctx: HubContext,
+	sessionId: string,
+	workspaceRoot: string,
+	cwd?: string,
+): ActivityLogSessionInfo {
+	const tracked = ctx.sessions.get(sessionId);
+	return {
+		sessionId,
+		...(tracked?.title ? { title: tracked.title } : {}),
+		workspaceRoot,
+		...(cwd ? { cwd } : {}),
 	};
 }
 
@@ -213,6 +232,34 @@ function recordResolvedGatewayApproval(
 	);
 }
 
+function recordResolvedApprovalActivity(
+	pending: PendingToolApproval,
+	result: ToolApprovalResult,
+	options: ResolveToolApprovalOptions,
+): void {
+	const activity = pending.activity;
+	if (!activity) return;
+	const resolution =
+		options.resolution ??
+		(result.approved ? "human_approved" : "human_denied");
+	const resolvedBy = options.resolvedBy ?? "peer";
+	const finalDecision = result.approved
+		? activity.verdict && activity.verdict.constraints.length > 0
+			? "allow_with_constraints"
+			: "allow"
+		: "deny";
+	logApprovalActivity({
+		...activity,
+		status: "decided",
+		approved: result.approved,
+		finalDecision,
+		resolution,
+		resolvedBy,
+		waitMs: Math.max(0, Date.now() - pending.createdAt),
+		...(result.reason ? { reason: result.reason } : {}),
+	});
+}
+
 export function resolveToolApproval(
 	ctx: HubContext,
 	approvalId: string,
@@ -234,6 +281,15 @@ export function resolveToolApproval(
 	} catch (error) {
 		console.warn(
 			`[gateway] failed to record approval audit: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+	}
+	try {
+		recordResolvedApprovalActivity(pending, result, options);
+	} catch (error) {
+		console.warn(
+			`[activity-log] failed to record approval result: ${
 				error instanceof Error ? error.message : String(error)
 			}`,
 		);
@@ -305,6 +361,28 @@ export async function requestToolApprovalFromWebview(
 ): Promise<ToolApprovalResult> {
 	const mode = await resolveSessionApprovalMode(ctx, request.sessionId);
 	const runtime = getGatewayRuntime();
+	const tracked = ctx.sessions.get(request.sessionId);
+	const workspaceRoot =
+		tracked?.workspaceRoot ||
+		ctx.lastSessionContext?.workspaceRoot ||
+		process.cwd();
+	const cwd = tracked?.cwd || ctx.lastSessionContext?.cwd || workspaceRoot;
+	const parsedCommands =
+		request.toolName === "run_commands"
+			? extractRunCommands(request.input)
+			: null;
+	const parsedCommandStrings = parsedCommands
+		? parsedCommands.map(commandText)
+		: [];
+	const activityBase = {
+		session: buildActivitySession(ctx, request.sessionId, workspaceRoot, cwd),
+		toolName: request.toolName,
+		toolCallId: request.toolCallId,
+		approvalMode: mode,
+		gatewayEnabled: runtime.enabled,
+		commands: parsedCommandStrings,
+		...(parsedCommandStrings.length === 0 ? { input: request.input } : {}),
+	};
 	let gateway:
 		| {
 				evaluation: GatewayEvaluation;
@@ -324,14 +402,8 @@ export async function requestToolApprovalFromWebview(
 		| undefined;
 
 	if (runtime.enabled && request.toolName === "run_commands") {
-		const parsed = extractRunCommands(request.input);
+		const parsed = parsedCommands;
 		if (parsed) {
-			const tracked = ctx.sessions.get(request.sessionId);
-			const workspaceRoot =
-				tracked?.workspaceRoot ||
-				ctx.lastSessionContext?.workspaceRoot ||
-				process.cwd();
-			const cwd = tracked?.cwd || ctx.lastSessionContext?.cwd || workspaceRoot;
 			const platform = process.platform;
 			const evaluation = await runtime.evaluate({
 				sessionId: request.sessionId,
@@ -340,7 +412,7 @@ export async function requestToolApprovalFromWebview(
 				toolName: request.toolName,
 				context: buildGatewayContext(request.sessionId, workspaceRoot, cwd),
 			});
-			const commands = parsed.map(commandText);
+			const commands = parsedCommandStrings;
 			let segmentOffset = 0;
 			const segments = parsed.map((command, index) => {
 				const raw = commands[index] ?? "";
@@ -379,20 +451,33 @@ export async function requestToolApprovalFromWebview(
 			const resolvedBy =
 				verdict.origin === "judge" ? ("judge" as const) : ("gateway" as const);
 			if (verdict.decision === "deny") {
+				const resolution = evaluation.classification.forbidden
+					? ("blocked" as const)
+					: ("auto_deny" as const);
 				try {
 					runtime.recordAudit(
 						buildGatewayAuditRecord({
 							...auditBase,
 							finalDecision: "deny",
-							resolution: evaluation.classification.forbidden
-								? "blocked"
-								: "auto_deny",
+							resolution,
 							resolvedBy,
 						}),
 					);
 				} catch {
 					// Audit writes are best-effort.
 				}
+				logApprovalActivity({
+					...activityBase,
+					verdict,
+					status: "decided",
+					approved: false,
+					finalDecision: "deny",
+					resolution,
+					resolvedBy,
+					reason: `Blocked by approval gateway (${verdict.level}): ${
+						verdict.reasons.join("; ") || "policy denied"
+					}`,
+				});
 				ctx.pushEvent(
 					"Command blocked by gateway",
 					`${commands.join(" ; ")} (${verdict.level}): ${verdict.reasons.join("; ")}`,
@@ -423,6 +508,16 @@ export async function requestToolApprovalFromWebview(
 				} catch {
 					// Audit writes are best-effort.
 				}
+				logApprovalActivity({
+					...activityBase,
+					verdict,
+					status: "decided",
+					approved: true,
+					finalDecision: verdict.decision,
+					resolution: "auto_allow",
+					resolvedBy,
+					reason: `Auto-approved by approval gateway (${verdict.level}).`,
+				});
 				ctx.pushEvent(
 					"Command auto-approved by gateway",
 					`${request.toolName} auto-approved (${verdict.level}${
@@ -469,6 +564,15 @@ export async function requestToolApprovalFromWebview(
 			console.info(
 				`[approval-policy] auto-approved ${request.toolName} for session ${request.sessionId} (${mode})`,
 			);
+			logApprovalActivity({
+				...activityBase,
+				status: "decided",
+				approved: true,
+				finalDecision: "allow",
+				resolution: "auto_allow",
+				resolvedBy: "hub",
+				reason: decision.reason,
+			});
 			return {
 				approved: true,
 				reason: `Auto-approved by Cline Hub (${mode}).`,
@@ -497,12 +601,31 @@ export async function requestToolApprovalFromWebview(
 				// Audit writes are best-effort.
 			}
 		}
+		logApprovalActivity({
+			...activityBase,
+			...(gateway ? { verdict: gateway.evaluation.verdict } : {}),
+			status: "decided",
+			approved: false,
+			finalDecision: "deny",
+			resolution: "offline",
+			resolvedBy: "hub",
+			reason: "No Cline Hub webview is attached to this session.",
+		});
 		return {
 			approved: false,
 			reason: "No Cline Hub webview is attached to this session.",
 		};
 	}
 
+	const pendingActivity: PendingApprovalActivity = {
+		...activityBase,
+		...(gateway ? { verdict: gateway.evaluation.verdict } : {}),
+	};
+	logApprovalActivity({
+		...pendingActivity,
+		status: "pending",
+		resolution: "pending",
+	});
 	const approvalId = createApprovalId();
 	ctx.pushEvent(
 		"Tool approval requested",
@@ -528,6 +651,7 @@ export async function requestToolApprovalFromWebview(
 			resolve,
 			timeout,
 			createdAt: Date.now(),
+			activity: pendingActivity,
 			...(gateway
 				? {
 						gateway: {

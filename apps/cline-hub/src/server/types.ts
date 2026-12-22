@@ -5,6 +5,7 @@ import type {
 	WebviewInboundMessage,
 	WebviewReasonLevel,
 } from "../webview-protocol";
+import type { ActivityLogSessionInfo } from "./activity-log";
 import type { ApprovalMode } from "./approval-policy";
 import type { GatewayVerdict } from "./gateway/types";
 
@@ -81,12 +82,24 @@ export type PendingGatewayApproval = {
 	}>;
 };
 
+export type PendingApprovalActivity = {
+	session: ActivityLogSessionInfo;
+	toolName: string;
+	toolCallId?: string;
+	approvalMode: ApprovalMode;
+	gatewayEnabled: boolean;
+	commands: string[];
+	input?: unknown;
+	verdict?: GatewayVerdict;
+};
+
 export type PendingToolApproval = {
 	sessionId: string;
 	resolve: (result: ToolApprovalResult) => void;
 	timeout: ReturnType<typeof setTimeout>;
 	createdAt: number;
 	gateway?: PendingGatewayApproval;
+	activity?: PendingApprovalActivity;
 };
 
 export type JsonRecord = Record<string, unknown>;

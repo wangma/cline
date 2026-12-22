@@ -1,6 +1,10 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { ToolApprovalRequest } from "@cline/shared";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { WebviewApprovalMode } from "../webview-protocol";
+import { configureActivityLog, resetActivityLog } from "./activity-log";
 import {
 	handleToolApprovalResponse,
 	requestToolApprovalFromWebview,
@@ -57,6 +61,14 @@ function attachPeer(ctx: HubContext): Record<string, unknown>[] {
 }
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	resetActivityLog();
+	for (const dir of tempDirs.splice(0)) {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 describe("requestToolApprovalFromWebview approval modes", () => {
 	it("manual mode still sends approval requests to attached peers", async () => {
@@ -216,5 +228,29 @@ describe("requestToolApprovalFromWebview approval modes", () => {
 		const result = await requestToolApprovalFromWebview(ctx, approvalRequest());
 		expect(result.approved).toBe(false);
 		expect(result.reason).toContain("No Cline Hub webview");
+	});
+
+	it("records legacy auto-approvals with the gateway-disabled marker", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "approvals-activity-"));
+		tempDirs.push(dir);
+		configureActivityLog({
+			enabled: true,
+			dir,
+			now: () => new Date(2026, 11, 22, 14, 32, 5),
+		});
+		const ctx = new HubContext();
+		ctx.sessions.set("s1", trackedSession("all-except-risky"));
+		const result = await requestToolApprovalFromWebview(
+			ctx,
+			approvalRequest({
+				toolName: "run_commands",
+				input: { commands: ["ls -la"] },
+			}),
+		);
+		expect(result.approved).toBe(true);
+		const text = fs.readFileSync(path.join(dir, "2026-12-22.md"), "utf8");
+		expect(text).toContain("网关：未启用（回退到旧版 approval-policy）");
+		expect(text).toContain("`ls -la`");
+		expect(text).toContain("resolvedBy=`hub`");
 	});
 });

@@ -1,6 +1,10 @@
 import type { CoreSessionEvent } from "@cline/core";
 import type { AgentEvent } from "@cline/shared";
 import type { WebviewToolEvent } from "../webview-protocol";
+import {
+	logCommandExecutionEnd,
+	logCommandExecutionStart,
+} from "./activity-log";
 import { rejectPendingApprovalsForSession } from "./approvals";
 import type { HubContext } from "./state";
 import { broadcastHubState } from "./state-payloads";
@@ -26,6 +30,18 @@ function sendChunkToSelectedPeers(
 	ctx.sendToSelectedPeers(sessionId, { type: "assistant_delta", text });
 }
 
+function activitySession(ctx: HubContext, sessionId: string) {
+	const tracked = ctx.sessions.get(sessionId);
+	return {
+		sessionId,
+		...(tracked?.title ? { title: tracked.title } : {}),
+		...(tracked?.workspaceRoot
+			? { workspaceRoot: tracked.workspaceRoot }
+			: {}),
+		...(tracked?.cwd ? { cwd: tracked.cwd } : {}),
+	};
+}
+
 function forwardAgentEvent(
 	ctx: HubContext,
 	sessionId: string,
@@ -41,6 +57,18 @@ function forwardAgentEvent(
 			return;
 		}
 		if (event.contentType === "tool") {
+			if (event.toolName === "run_commands") {
+				try {
+					logCommandExecutionStart({
+						session: activitySession(ctx, sessionId),
+						toolName: event.toolName,
+						toolCallId: event.toolCallId,
+						input: event.input,
+					});
+				} catch {
+					// Activity logging is best-effort and never blocks tool events.
+				}
+			}
 			ctx.sendToSelectedPeers(sessionId, {
 				type: "tool_event",
 				text: `Running ${event.toolName ?? "tool"}...`,
@@ -81,6 +109,21 @@ function forwardAgentEvent(
 		}
 		if (event.contentType === "tool") {
 			const toolName = event.toolName ?? "tool";
+			if (toolName === "run_commands") {
+				try {
+					logCommandExecutionEnd({
+						session: activitySession(ctx, sessionId),
+						toolName,
+						toolCallId: event.toolCallId,
+						status: event.error ? "failed" : "completed",
+						output: event.output,
+						error: event.error,
+						durationMs: event.durationMs,
+					});
+				} catch {
+					// Activity logging is best-effort and never blocks tool events.
+				}
+			}
 			ctx.sendToSelectedPeers(sessionId, {
 				type: "tool_event",
 				text: event.error

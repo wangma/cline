@@ -1,4 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CoreSessionEvent } from "@cline/core";
 import type { HubContext } from "./state";
 
@@ -8,7 +11,17 @@ import type { HubContext } from "./state";
 vi.mock("./approvals", () => ({ rejectPendingApprovalsForSession: vi.fn() }));
 vi.mock("./state-payloads", () => ({ broadcastHubState: vi.fn() }));
 
+import { configureActivityLog, resetActivityLog } from "./activity-log";
 import { handleSessionEvent } from "./agent-events";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	resetActivityLog();
+	for (const dir of tempDirs.splice(0)) {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 function makeContextWithPeer(sessionId: string): {
 	ctx: HubContext;
@@ -73,5 +86,59 @@ describe("handleSessionEvent — agent error events", () => {
 				recoverable: false,
 			},
 		]);
+	});
+});
+
+describe("handleSessionEvent — command execution activity log", () => {
+	it("logs run_commands start and completion events in real time", () => {
+		const dir = fs.mkdtempSync(
+			path.join(os.tmpdir(), "agent-events-activity-"),
+		);
+		tempDirs.push(dir);
+		configureActivityLog({
+			enabled: true,
+			dir,
+			now: () => new Date(2026, 11, 22, 14, 32, 5),
+		});
+		const { ctx } = makeContextWithPeer("session-1");
+
+		handleSessionEvent(ctx, {
+			type: "agent_event",
+			payload: {
+				sessionId: "session-1",
+				event: {
+					type: "content_start",
+					contentType: "tool",
+					toolName: "run_commands",
+					toolCallId: "call-1",
+					input: { commands: ["cmake --build build -j4"] },
+				},
+			},
+		});
+		const logPath = path.join(dir, "2026-12-22.md");
+		expect(fs.readFileSync(logPath, "utf8")).toContain(
+			"[执行开始] `run_commands`",
+		);
+
+		handleSessionEvent(ctx, {
+			type: "agent_event",
+			payload: {
+				sessionId: "session-1",
+				event: {
+					type: "content_end",
+					contentType: "tool",
+					toolName: "run_commands",
+					toolCallId: "call-1",
+					output: { exitCode: 0, stdout: "built ok" },
+					durationMs: 1234,
+				},
+			},
+		});
+		const text = fs.readFileSync(logPath, "utf8");
+		expect(text).toContain("`cmake --build build -j4`");
+		expect(text).toContain("[执行完成] ✅ 成功");
+		expect(text).toContain("退出码：0");
+		expect(text).toContain("耗时：1234 ms");
+		expect(text).toContain("built ok");
 	});
 });

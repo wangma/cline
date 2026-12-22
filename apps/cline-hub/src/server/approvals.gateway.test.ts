@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ToolApprovalRequest } from "@cline/shared";
 import { afterEach, describe, expect, it } from "vitest";
+import { configureActivityLog, resetActivityLog } from "./activity-log";
 import {
 	defaultGatewayConfig,
 	GatewayRuntime,
@@ -40,6 +41,7 @@ function setupRuntime(configOverrides: Partial<ReturnType<typeof defaultGatewayC
 }
 
 afterEach(() => {
+	resetActivityLog();
 	setGatewayRuntime(
 		new GatewayRuntime({
 			config: defaultGatewayConfig(),
@@ -52,7 +54,13 @@ afterEach(() => {
 	}
 });
 
-function trackedSession(approvalMode: "manual" | "safe-commands" | "non-command" = "safe-commands"): TrackedSession {
+function trackedSession(
+	approvalMode:
+		| "manual"
+		| "safe-commands"
+		| "non-command"
+		| "all-except-risky" = "safe-commands",
+): TrackedSession {
 	return {
 		sessionId: "s1",
 		status: "running",
@@ -187,5 +195,49 @@ describe("gateway-wired approvals", () => {
 		});
 		await expect(pending).resolves.toMatchObject({ approved: true });
 		expect(runtime.tickets.counts().active).toBe(0);
+	});
+
+	it("records gateway approvals and human resolutions in the daily activity log", async () => {
+		const { dir } = setupRuntime();
+		const activityDir = path.join(dir, "activity");
+		configureActivityLog({
+			enabled: true,
+			dir: activityDir,
+			now: () => new Date(2026, 11, 22, 14, 32, 5),
+		});
+		const ctx = new HubContext();
+		ctx.sessions.set("s1", trackedSession("all-except-risky"));
+
+		const auto = await requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["ls -la"]),
+		);
+		expect(auto.approved).toBe(true);
+
+		const sent = attachPeer(ctx);
+		const pending = requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["echo $(whoami)"]),
+		);
+		await tick();
+		const request = sent.find((message) => message.type === "approval_request");
+		handleToolApprovalResponse(ctx, {
+			type: "approval_response",
+			approvalId: String(request?.approvalId),
+			approved: true,
+		});
+		await expect(pending).resolves.toMatchObject({ approved: true });
+
+		const text = fs.readFileSync(
+			path.join(activityDir, "2026-12-22.md"),
+			"utf8",
+		);
+		expect(text).toContain("# 2026-12-22 审批与命令执行记录");
+		expect(text).toContain("网关：已启用");
+		expect(text).toContain("resolution=`auto_allow`");
+		expect(text).toContain("`ls -la`");
+		expect(text).toContain("[审批] ⏳ 审批请求 · 等待人工审批");
+		expect(text).toContain("resolution=`human_approved`");
+		expect(text).toContain("`echo $(whoami)`");
 	});
 });

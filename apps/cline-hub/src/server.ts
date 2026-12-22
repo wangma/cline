@@ -1,5 +1,6 @@
 import { CORE_BUILD_VERSION } from "@cline/core";
 import { isNonLocalBindHost } from "./options";
+import { configureActivityLog } from "./server/activity-log";
 import {
 	handleToolApprovalResponse,
 	rejectOrphanedApprovals,
@@ -98,6 +99,7 @@ export function isPublicBrowserRoute(_req: Request, url: URL): boolean {
 }
 
 export async function startClineHubDashboardServer(): Promise<ClineHubDashboardServer> {
+	configureActivityLog({ env: process.env });
 	const ctx = new HubContext();
 	const assets = new WebviewAssets(webviewDistDir);
 	const syncClientsAndSessions = () => syncHubClientsAndSessions(ctx);
