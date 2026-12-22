@@ -47,7 +47,11 @@ export class GatewayTicketStore {
 	private readonly storePath: string | null;
 
 	constructor(
-		options: { path?: string | null; now?: () => number; env?: NodeJS.ProcessEnv } = {},
+		options: {
+			path?: string | null;
+			now?: () => number;
+			env?: NodeJS.ProcessEnv;
+		} = {},
 	) {
 		this.now = options.now ?? (() => Date.now());
 		this.storePath =
@@ -124,15 +128,25 @@ export class GatewayTicketStore {
 		return ticket;
 	}
 
-	consume(input: ConsumeTicketInput): GatewayTicket | undefined {
-		this.prune();
-		const ticket = this.tickets.find(
+	private findUsable(input: ConsumeTicketInput): GatewayTicket | undefined {
+		return this.tickets.find(
 			(entry) =>
 				entry.sessionId === input.sessionId &&
 				(entry.normalizedCommand.toLowerCase() ===
 					input.normalizedCommand.toLowerCase() ||
 					patternMatches(entry.pattern, input.normalizedCommand)),
 		);
+	}
+
+	/** Non-consuming lookup used by shadow-mode counterfactual evaluation. */
+	peek(input: ConsumeTicketInput): GatewayTicket | undefined {
+		this.prune();
+		return this.findUsable(input);
+	}
+
+	consume(input: ConsumeTicketInput): GatewayTicket | undefined {
+		this.prune();
+		const ticket = this.findUsable(input);
 		if (!ticket) return undefined;
 		ticket.uses += 1;
 		if (ticket.uses >= ticket.maxUses) {

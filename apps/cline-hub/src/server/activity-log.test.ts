@@ -8,6 +8,7 @@ import {
 	logApprovalActivity,
 	logCommandExecutionEnd,
 	logCommandExecutionStart,
+	logGatewayModeChange,
 	resetActivityLog,
 	resolveActivityLogDir,
 	resolveActivityLogPath,
@@ -196,6 +197,29 @@ describe("activity log markdown output", () => {
 		expect(text).not.toContain("hunter2");
 		expect(text).not.toContain("ghp_");
 		expect(text).toContain("[REDACTED]");
+	});
+
+	it("records mode changes with experiment group and persistence warnings", () => {
+		const dir = tempDir();
+		configureActivityLog({
+			env: { CLINE_HUB_ACTIVITY_LOG_DIR: dir },
+			now: fixedNow,
+		});
+		logGatewayModeChange({
+			previousMode: "active",
+			mode: "off",
+			experimentGroup: "control-a",
+			configVersion: 3,
+			updatedBy: "mobile",
+			persistError: "disk full",
+		});
+		const text = fs.readFileSync(path.join(dir, "2026-12-22.md"), "utf8");
+		expect(text).toContain("[网关切换] ⏹ 已关闭");
+		expect(text).toContain("模式：`active` → `off`");
+		expect(text).toContain("实验组：`control-a`");
+		expect(text).toContain("配置版本：`3`");
+		expect(text).toContain("操作者：`mobile`");
+		expect(text).toContain("持久化警告：disk full");
 	});
 
 	it("truncates oversized command output but keeps head and tail", () => {

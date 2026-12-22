@@ -3,7 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { extractRunCommands } from "./approval-policy";
 import { redactSecrets } from "./gateway/redaction";
-import type { GatewayAction, GatewayVerdict } from "./gateway/types";
+import type {
+	GatewayAction,
+	GatewayMode,
+	GatewayVerdict,
+} from "./gateway/types";
+import { defaultExperimentGroup } from "./gateway/types";
 
 export interface ActivityLogSessionInfo {
 	sessionId: string;
@@ -33,6 +38,12 @@ export interface ApprovalActivityInput {
 	toolCallId?: string;
 	approvalMode: string;
 	gatewayEnabled: boolean;
+	gatewayMode?: GatewayMode;
+	experimentGroup?: string;
+	configVersion?: number;
+	legacyDecision?: string;
+	legacyReason?: string;
+	shadow?: boolean;
 	commands?: string[];
 	input?: unknown;
 	verdict?: GatewayVerdict;
@@ -43,6 +54,17 @@ export interface ApprovalActivityInput {
 	resolvedBy?: string;
 	waitMs?: number;
 	reason?: string;
+}
+
+export interface GatewayModeChangeActivityInput {
+	timestamp?: Date;
+	previousMode: GatewayMode;
+	mode: GatewayMode;
+	experimentGroup?: string;
+	configVersion?: number;
+	updatedBy: string;
+	locked?: boolean;
+	persistError?: string;
 }
 
 export interface CommandExecutionStartInput {
@@ -152,6 +174,7 @@ function longestRun(text: string, char: string): number {
 
 function cleanText(text: string): string {
 	return redactSecrets(
+		// biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape sequences from captured terminal output
 		text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "").replace(/\r\n/g, "\n"),
 	);
 }
@@ -159,8 +182,7 @@ function cleanText(text: string): string {
 function inlineCode(value: string): string {
 	const cleaned = cleanText(value).replace(/\s*\r?\n\s*/g, " ⏎ ");
 	const fence = "`".repeat(Math.max(1, longestRun(cleaned, "`") + 1));
-	const padding =
-		cleaned.startsWith("`") || cleaned.endsWith("`") ? " " : "";
+	const padding = cleaned.startsWith("`") || cleaned.endsWith("`") ? " " : "";
 	return `${fence}${padding}${cleaned}${padding}${fence}`;
 }
 
@@ -202,7 +224,12 @@ function extractExitCodes(
 	found: number[] = [],
 	depth = 0,
 ): number[] {
-	if (depth > 5 || found.length >= 12 || value === null || value === undefined) {
+	if (
+		depth > 5 ||
+		found.length >= 12 ||
+		value === null ||
+		value === undefined
+	) {
 		return found;
 	}
 	if (Array.isArray(value)) {
@@ -233,10 +260,7 @@ function truncateMiddle(
 	if (originalLength <= maxChars) {
 		return { text, truncated: false, originalLength };
 	}
-	const headLength = Math.min(
-		800,
-		Math.max(200, Math.floor(maxChars * 0.25)),
-	);
+	const headLength = Math.min(800, Math.max(200, Math.floor(maxChars * 0.25)));
 	const tailLength = Math.max(0, maxChars - headLength);
 	const omitted = originalLength - headLength - tailLength;
 	return {
@@ -251,7 +275,12 @@ function truncateMiddle(
 function formatOutputValue(
 	output: unknown,
 	maxChars: number,
-): { text: string; originalLength: number; truncated: boolean; exitCodes: number[] } {
+): {
+	text: string;
+	originalLength: number;
+	truncated: boolean;
+	exitCodes: number[];
+} {
 	const exitCodes = extractExitCodes(output);
 	if (output === undefined || output === null) {
 		return { text: "", originalLength: 0, truncated: false, exitCodes };
@@ -291,14 +320,8 @@ function appendMarkdown(now: Date, markdown: string): ActivityLogWriteResult {
 		} catch {
 			needsHeader = true;
 		}
-		const header = needsHeader
-			? `# ${dateStamp} 审批与命令执行记录\n\n`
-			: "";
-		fs.appendFileSync(
-			filePath,
-			`${header}${markdown.trimEnd()}\n\n`,
-			"utf8",
-		);
+		const header = needsHeader ? `# ${dateStamp} 审批与命令执行记录\n\n` : "";
+		fs.appendFileSync(filePath, `${header}${markdown.trimEnd()}\n\n`, "utf8");
 		return { ok: true, path: filePath };
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
@@ -340,22 +363,58 @@ function formatApprovalMarkdown(
 		}`,
 	);
 	lines.push(`- 审批模式：${inlineCode(record.approvalMode)}`);
-	lines.push(
-		`- 网关：${
-			record.gatewayEnabled
-				? record.verdict
-					? "已启用（网关已评估）"
-					: "已启用（本次未评估，走旧版 approval-policy）"
-				: "未启用（回退到旧版 approval-policy）"
-		}`,
-	);
+	const gatewayMode =
+		record.gatewayMode ?? (record.gatewayEnabled ? "active" : "off");
+	const shadow = record.shadow === true || gatewayMode === "shadow";
+	const experimentGroup =
+		record.experimentGroup ??
+		(record.gatewayMode ? defaultExperimentGroup(gatewayMode) : undefined);
+	if (shadow) {
+		lines.push("- 网关：shadow（仅观察，不改变实际审批）");
+	} else {
+		lines.push(
+			`- 网关：${
+				record.gatewayEnabled
+					? record.verdict
+						? "已启用（网关已评估）"
+						: "已启用（本次未评估，走旧版 approval-policy）"
+					: "未启用（回退到旧版 approval-policy）"
+			}`,
+		);
+	}
+	if (
+		record.gatewayMode ||
+		record.experimentGroup ||
+		record.configVersion !== undefined
+	) {
+		const parts = [
+			`模式 ${inlineCode(gatewayMode)}`,
+			experimentGroup ? `实验组 ${inlineCode(experimentGroup)}` : undefined,
+			record.configVersion !== undefined
+				? `配置版本 ${inlineCode(String(record.configVersion))}`
+				: undefined,
+		].filter(Boolean);
+		lines.push(`- 网关模式：${parts.join("，")}`);
+	}
+	if (shadow) {
+		lines.push("- 生效说明：shadow 反事实评估，不改变实际审批结果");
+	}
+	if (record.legacyDecision) {
+		lines.push(
+			`- 旧版策略判定：${inlineCode(record.legacyDecision)}${
+				record.legacyReason ? `（${cleanText(record.legacyReason)}）` : ""
+			}`,
+		);
+	}
 	const verdict = record.verdict;
 	if (verdict) {
 		lines.push(`- 风险等级：${inlineCode(verdict.level)}`);
 		lines.push(
-			`- 网关决策：${inlineCode(verdict.decision)}（来源 ${inlineCode(
-				verdict.origin,
-			)}${verdict.ruleId ? `，规则 ${inlineCode(verdict.ruleId)}` : ""}）`,
+			`- ${shadow ? "网关反事实决策（不生效）" : "网关决策"}：${inlineCode(
+				verdict.decision,
+			)}（来源 ${inlineCode(verdict.origin)}${
+				verdict.ruleId ? `，规则 ${inlineCode(verdict.ruleId)}` : ""
+			}）`,
 		);
 		if (verdict.categories.length > 0) {
 			lines.push(
@@ -365,7 +424,10 @@ function formatApprovalMarkdown(
 		if (verdict.constraints.length > 0) {
 			lines.push(
 				`- 约束：${verdict.constraints
-					.map((constraint) => `${inlineCode(constraint.kind)}: ${cleanText(constraint.detail)}`)
+					.map(
+						(constraint) =>
+							`${inlineCode(constraint.kind)}: ${cleanText(constraint.detail)}`,
+					)
 					.join("；")}`,
 			);
 		}
@@ -438,6 +500,34 @@ export function logApprovalActivity(
 	return appendMarkdown(when, formatApprovalMarkdown(input, when));
 }
 
+export function logGatewayModeChange(
+	input: GatewayModeChangeActivityInput,
+): ActivityLogWriteResult {
+	const when = input.timestamp ?? activeOptions.now();
+	const group = input.experimentGroup ?? defaultExperimentGroup(input.mode);
+	const lines = [
+		`## ${localTimeStamp(when)} [网关切换] ${
+			input.mode === "off"
+				? "⏹ 已关闭"
+				: input.mode === "shadow"
+					? "👁 影子观察"
+					: "▶ 已启用"
+		}`,
+		"",
+		`- 模式：${inlineCode(input.previousMode)} → ${inlineCode(input.mode)}`,
+		`- 实验组：${inlineCode(group)}`,
+	];
+	if (input.configVersion !== undefined) {
+		lines.push(`- 配置版本：${inlineCode(String(input.configVersion))}`);
+	}
+	lines.push(`- 操作者：${inlineCode(input.updatedBy)}`);
+	if (input.locked) lines.push("- 锁定：是");
+	if (input.persistError) {
+		lines.push(`- 持久化警告：${cleanText(input.persistError)}`);
+	}
+	return appendMarkdown(when, lines.join("\n"));
+}
+
 export function logCommandExecutionStart(
 	input: CommandExecutionStartInput,
 ): ActivityLogWriteResult {
@@ -458,10 +548,7 @@ export function logCommandExecutionStart(
 	if (input.session.workspaceRoot) {
 		lines.push(`- 工作区：${inlineCode(input.session.workspaceRoot)}`);
 	}
-	if (
-		input.session.cwd &&
-		input.session.cwd !== input.session.workspaceRoot
-	) {
+	if (input.session.cwd && input.session.cwd !== input.session.workspaceRoot) {
 		lines.push(`- 当前目录：${inlineCode(input.session.cwd)}`);
 	}
 	if (input.toolCallId) {
@@ -500,10 +587,7 @@ export function logCommandExecutionEnd(
 	if (input.session.workspaceRoot) {
 		lines.push(`- 工作区：${inlineCode(input.session.workspaceRoot)}`);
 	}
-	if (
-		input.session.cwd &&
-		input.session.cwd !== input.session.workspaceRoot
-	) {
+	if (input.session.cwd && input.session.cwd !== input.session.workspaceRoot) {
 		lines.push(`- 当前目录：${inlineCode(input.session.cwd)}`);
 	}
 	if (input.toolName) {
@@ -532,6 +616,3 @@ export function logCommandExecutionEnd(
 	}
 	return appendMarkdown(when, lines.join("\n"));
 }
-
-
-

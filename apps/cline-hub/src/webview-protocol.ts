@@ -78,6 +78,8 @@ export type WebviewApprovalMode =
 	| "safe-commands"
 	| "all-except-risky";
 
+export type WebviewGatewayMode = "off" | "shadow" | "active";
+
 export type WebviewConfig = {
 	provider?: string;
 	model?: string;
@@ -122,6 +124,13 @@ export type WebviewGatewaySummary = {
 
 export type WebviewGatewayStatus = {
 	enabled: boolean;
+	mode: WebviewGatewayMode;
+	modeSource: "state" | "lock" | "env" | "config" | "default";
+	locked: boolean;
+	experimentGroup: string;
+	configVersion: number;
+	statePath?: string;
+	persistError?: string;
 	configPath?: string;
 	configLoaded: boolean;
 	configError?: string;
@@ -363,7 +372,12 @@ export type WebviewInboundMessage =
 			overwrite?: boolean;
 	  }
 	| { type: "backups.list"; requestId: string }
-	| { type: "backups.cleanup"; requestId: string; sessionId?: string; all?: boolean }
+	| {
+			type: "backups.cleanup";
+			requestId: string;
+			sessionId?: string;
+			all?: boolean;
+	  }
 	| {
 			type: "desktopCommand";
 			id: string;
@@ -387,6 +401,14 @@ export type WebviewInboundMessage =
 			remember?: boolean;
 	  }
 	| { type: "gateway_status"; requestId: string }
+	| {
+			type: "gateway_set_mode";
+			requestId: string;
+			mode: WebviewGatewayMode;
+			/** Omit to preserve, null/"" to clear the custom group. */
+			experimentGroup?: string | null;
+	  }
+	| { type: "gateway_reload"; requestId: string }
 	| { type: "loadModels"; providerId: string }
 	| { type: "loadProviderCatalog" }
 	| {
@@ -469,6 +491,14 @@ export type WebviewOutboundMessage =
 			type: "gateway_status";
 			requestId?: string;
 			status: WebviewGatewayStatus;
+	  }
+	| {
+			type: "gateway_mode_result";
+			requestId: string;
+			ok: boolean;
+			status?: WebviewGatewayStatus;
+			error?: string;
+			code?: string;
 	  }
 	| {
 			type: "turn_done";

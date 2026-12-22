@@ -7,7 +7,7 @@ import type {
 } from "../webview-protocol";
 import type { ActivityLogSessionInfo } from "./activity-log";
 import type { ApprovalMode } from "./approval-policy";
-import type { GatewayVerdict } from "./gateway/types";
+import type { GatewayMode, GatewayVerdict } from "./gateway/types";
 
 export type BrowserFrame = WebviewInboundMessage | { type: "restart_hub" };
 
@@ -70,6 +70,12 @@ export type PendingGatewayApproval = {
 	verdict: GatewayVerdict;
 	commands: string[];
 	approvalMode: ApprovalMode;
+	mode: GatewayMode;
+	experimentGroup: string;
+	configVersion: number;
+	legacyDecision: string;
+	legacyReason?: string;
+	shadow: boolean;
 	toolName: string;
 	platform: string;
 	workspaceRoot: string;
@@ -88,6 +94,12 @@ export type PendingApprovalActivity = {
 	toolCallId?: string;
 	approvalMode: ApprovalMode;
 	gatewayEnabled: boolean;
+	gatewayMode?: GatewayMode;
+	experimentGroup?: string;
+	configVersion?: number;
+	legacyDecision?: string;
+	legacyReason?: string;
+	shadow?: boolean;
 	commands: string[];
 	input?: unknown;
 	verdict?: GatewayVerdict;

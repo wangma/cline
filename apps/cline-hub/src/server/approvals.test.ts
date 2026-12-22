@@ -2,19 +2,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ToolApprovalRequest } from "@cline/shared";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { WebviewApprovalMode } from "../webview-protocol";
 import { configureActivityLog, resetActivityLog } from "./activity-log";
 import {
 	handleToolApprovalResponse,
 	requestToolApprovalFromWebview,
 } from "./approvals";
+import {
+	defaultGatewayConfig,
+	GatewayRuntime,
+	setGatewayRuntime,
+} from "./gateway";
 import { HubContext } from "./state";
 import type { BrowserPeer, TrackedSession } from "./types";
 
-function trackedSession(
-	approvalMode?: WebviewApprovalMode,
-): TrackedSession {
+function trackedSession(approvalMode?: WebviewApprovalMode): TrackedSession {
 	return {
 		sessionId: "s1",
 		status: "running",
@@ -63,8 +66,24 @@ function attachPeer(ctx: HubContext): Record<string, unknown>[] {
 const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const tempDirs: string[] = [];
 
+function resetDefaultRuntime(): void {
+	setGatewayRuntime(
+		new GatewayRuntime({
+			config: defaultGatewayConfig(),
+			audit: false,
+			ticketStorePath: null,
+			statePath: null,
+		}),
+	);
+}
+
+beforeEach(() => {
+	resetDefaultRuntime();
+});
+
 afterEach(() => {
 	resetActivityLog();
+	resetDefaultRuntime();
 	for (const dir of tempDirs.splice(0)) {
 		fs.rmSync(dir, { recursive: true, force: true });
 	}

@@ -5,21 +5,23 @@ import type { ToolApprovalRequest } from "@cline/shared";
 import { afterEach, describe, expect, it } from "vitest";
 import { configureActivityLog, resetActivityLog } from "./activity-log";
 import {
+	handleToolApprovalResponse,
+	requestToolApprovalFromWebview,
+} from "./approvals";
+import {
 	defaultGatewayConfig,
 	GatewayRuntime,
 	readAuditRecords,
 	setGatewayRuntime,
 } from "./gateway";
-import {
-	handleToolApprovalResponse,
-	requestToolApprovalFromWebview,
-} from "./approvals";
 import { HubContext } from "./state";
 import type { BrowserPeer, TrackedSession } from "./types";
 
 const tempDirs: string[] = [];
 
-function setupRuntime(configOverrides: Partial<ReturnType<typeof defaultGatewayConfig>> = {}) {
+function setupRuntime(
+	configOverrides: Partial<ReturnType<typeof defaultGatewayConfig>> = {},
+) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "approvals-gateway-"));
 	tempDirs.push(dir);
 	const runtime = new GatewayRuntime({
@@ -27,6 +29,7 @@ function setupRuntime(configOverrides: Partial<ReturnType<typeof defaultGatewayC
 		audit: true,
 		auditPath: path.join(dir, "audit.jsonl"),
 		ticketStorePath: path.join(dir, "tickets.json"),
+		statePath: null,
 		probe: () => ({
 			timestamp: "2026-01-01T00:00:00.000Z",
 			ok: true,
@@ -47,6 +50,7 @@ afterEach(() => {
 			config: defaultGatewayConfig(),
 			audit: false,
 			ticketStorePath: null,
+			statePath: null,
 		}),
 	);
 	for (const dir of tempDirs.splice(0)) {
@@ -111,7 +115,10 @@ describe("gateway-wired approvals", () => {
 		const ctx = new HubContext();
 		ctx.sessions.set("s1", trackedSession());
 
-		const result = await requestToolApprovalFromWebview(ctx, commandRequest(["ls -la"]));
+		const result = await requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["ls -la"]),
+		);
 		expect(result.approved).toBe(true);
 		expect(result.reason).toContain("approval gateway");
 		expect(ctx.pendingToolApprovals.size).toBe(0);
@@ -134,10 +141,15 @@ describe("gateway-wired approvals", () => {
 		ctx.sessions.set("s1", trackedSession());
 		const sent = attachPeer(ctx);
 
-		const result = await requestToolApprovalFromWebview(ctx, commandRequest([":(){ :|:& };:"]));
+		const result = await requestToolApprovalFromWebview(
+			ctx,
+			commandRequest([":(){ :|:& };:"]),
+		);
 		expect(result.approved).toBe(false);
 		expect(result.reason).toContain("Blocked by approval gateway");
-		expect(sent.find((message) => message.type === "approval_request")).toBeUndefined();
+		expect(
+			sent.find((message) => message.type === "approval_request"),
+		).toBeUndefined();
 
 		const records = readAuditRecords({ path: runtime.auditPath });
 		expect(records).toHaveLength(1);
@@ -154,10 +166,16 @@ describe("gateway-wired approvals", () => {
 		ctx.sessions.set("s1", trackedSession());
 		const sent = attachPeer(ctx);
 
-		const pending = requestToolApprovalFromWebview(ctx, commandRequest(["echo $(whoami)"]));
+		const pending = requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["echo $(whoami)"]),
+		);
 		await tick();
 		const request = sent.find((message) => message.type === "approval_request");
-		expect(request?.gateway).toMatchObject({ decision: "ask_human", level: "L2" });
+		expect(request?.gateway).toMatchObject({
+			decision: "ask_human",
+			level: "L2",
+		});
 
 		handleToolApprovalResponse(ctx, {
 			type: "approval_response",
@@ -182,7 +200,10 @@ describe("gateway-wired approvals", () => {
 		ctx.sessions.set("s1", trackedSession("manual"));
 		const sent = attachPeer(ctx);
 
-		const pending = requestToolApprovalFromWebview(ctx, commandRequest(["ls -la"]));
+		const pending = requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["ls -la"]),
+		);
 		await tick();
 		const request = sent.find((message) => message.type === "approval_request");
 		expect(request).toBeTruthy();
@@ -239,5 +260,181 @@ describe("gateway-wired approvals", () => {
 		expect(text).toContain("[审批] ⏳ 审批请求 · 等待人工审批");
 		expect(text).toContain("resolution=`human_approved`");
 		expect(text).toContain("`echo $(whoami)`");
+	});
+
+	it("off mode uses only the legacy approval policy and logs legacy decisions", async () => {
+		const { runtime, dir } = setupRuntime();
+		runtime.setMode("off", { updatedBy: "mobile" });
+		const activityDir = path.join(dir, "activity");
+		configureActivityLog({
+			enabled: true,
+			dir: activityDir,
+			now: () => new Date(2026, 11, 22, 15, 0, 0),
+		});
+		const ctx = new HubContext();
+		ctx.sessions.set("s1", trackedSession("all-except-risky"));
+
+		const result = await requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["ls -la"]),
+		);
+		expect(result.approved).toBe(true);
+		expect(result.reason).toContain("all-except-risky");
+		expect(ctx.events[0]?.title).toBe("Tool auto-approved");
+		expect(readAuditRecords({ path: runtime.auditPath })).toHaveLength(0);
+		const text = fs.readFileSync(
+			path.join(activityDir, "2026-12-22.md"),
+			"utf8",
+		);
+		expect(text).toContain("网关：未启用（回退到旧版 approval-policy）");
+		expect(text).toContain("模式 `off`");
+		expect(text).toContain("旧版策略判定：`allow`");
+	});
+
+	it("shadow mode keeps legacy behavior and hides the counterfactual verdict from the phone", async () => {
+		const { runtime } = setupRuntime();
+		runtime.setMode("shadow", { updatedBy: "mobile" });
+		const ctx = new HubContext();
+		ctx.sessions.set("s1", trackedSession("safe-commands"));
+		const sent = attachPeer(ctx);
+
+		const pending = requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["echo $(whoami)"]),
+		);
+		await tick();
+		const request = sent.find((message) => message.type === "approval_request");
+		expect(request).toBeTruthy();
+		expect(request?.gateway).toBeUndefined();
+		const stored = ctx.pendingToolApprovals.get(String(request?.approvalId));
+		expect(stored?.gateway?.shadow).toBe(true);
+		expect(stored?.gateway?.verdict.decision).toBe("ask_human");
+
+		handleToolApprovalResponse(ctx, {
+			type: "approval_response",
+			approvalId: String(request?.approvalId),
+			approved: true,
+			remember: true,
+		});
+		await expect(pending).resolves.toMatchObject({ approved: true });
+
+		const records = readAuditRecords({ path: runtime.auditPath });
+		expect(records).toHaveLength(1);
+		expect(records[0]).toMatchObject({
+			mode: "shadow",
+			shadow: true,
+			legacyDecision: "ask_human",
+			decision: "ask_human",
+			finalDecision: "allow",
+			resolution: "human_approved",
+			resolvedBy: "peer",
+		});
+		expect(runtime.tickets.counts().active).toBe(0);
+		expect(runtime.status().commandsInSession.s1).toBeUndefined();
+	});
+
+	it("shadow mode records legacy auto-approvals without changing behavior", async () => {
+		const { runtime, dir } = setupRuntime();
+		runtime.setMode("shadow", { updatedBy: "mobile" });
+		const activityDir = path.join(dir, "activity-shadow");
+		configureActivityLog({
+			enabled: true,
+			dir: activityDir,
+			now: () => new Date(2026, 11, 22, 15, 5, 0),
+		});
+		const ctx = new HubContext();
+		ctx.sessions.set("s1", trackedSession("all-except-risky"));
+
+		const result = await requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["ls -la"]),
+		);
+		expect(result.approved).toBe(true);
+		expect(result.reason).toContain("all-except-risky");
+		expect(ctx.events[0]?.title).toBe("Tool auto-approved");
+
+		const records = readAuditRecords({ path: runtime.auditPath });
+		expect(records).toHaveLength(1);
+		expect(records[0]).toMatchObject({
+			mode: "shadow",
+			shadow: true,
+			legacyDecision: "allow",
+			decision: "allow",
+			finalDecision: "allow",
+			resolution: "auto_allow",
+			resolvedBy: "hub",
+		});
+		const text = fs.readFileSync(
+			path.join(activityDir, "2026-12-22.md"),
+			"utf8",
+		);
+		expect(text).toContain("网关：shadow（仅观察，不改变实际审批）");
+		expect(text).toContain("模式 `shadow`");
+		expect(text).toContain("网关反事实决策（不生效）：`allow`");
+		expect(text).toContain("旧版策略判定：`allow`");
+	});
+
+	it("records mode, experiment group, and config version on active audits", async () => {
+		const { runtime } = setupRuntime();
+		runtime.setMode("active", {
+			experimentGroup: "treatment-a",
+			updatedBy: "mobile",
+		});
+		const ctx = new HubContext();
+		ctx.sessions.set("s1", trackedSession("safe-commands"));
+
+		const result = await requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["ls -la"]),
+		);
+		expect(result.approved).toBe(true);
+		const records = readAuditRecords({ path: runtime.auditPath });
+		expect(records[0]).toMatchObject({
+			mode: "active",
+			experimentGroup: "treatment-a",
+			configVersion: 1,
+			legacyDecision: "allow",
+			finalDecision: "allow",
+			resolution: "auto_allow",
+		});
+	});
+
+	it("switches modes immediately at runtime", async () => {
+		const { runtime } = setupRuntime({
+			allowRules: [
+				{
+					id: "allow-make",
+					pattern: /^make build$/,
+					reason: "standard build",
+					level: "L1",
+				},
+			],
+		});
+		const ctx = new HubContext();
+		ctx.sessions.set("s1", trackedSession("safe-commands"));
+		runtime.setMode("active", { updatedBy: "mobile" });
+		const active = await requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["make build"]),
+		);
+		expect(active.approved).toBe(true);
+		expect(active.reason).toContain("approval gateway");
+
+		runtime.setMode("off", { updatedBy: "mobile" });
+		const sent = attachPeer(ctx);
+		const pending = requestToolApprovalFromWebview(
+			ctx,
+			commandRequest(["make build"]),
+		);
+		await tick();
+		const request = sent.find((message) => message.type === "approval_request");
+		expect(request).toBeTruthy();
+		expect(request?.gateway).toBeUndefined();
+		handleToolApprovalResponse(ctx, {
+			type: "approval_response",
+			approvalId: String(request?.approvalId),
+			approved: false,
+		});
+		await expect(pending).resolves.toMatchObject({ approved: false });
 	});
 });

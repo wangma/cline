@@ -1,12 +1,17 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type {
-	AcceptanceCheck,
-	GatewayConfigFile,
-	GatewayLimitsConfig,
-	ResolvedGatewayConfig,
-	RiskLevel,
+import {
+	type AcceptanceCheck,
+	type GatewayConfigFile,
+	type GatewayLimitsConfig,
+	type GatewayMode,
+	type GatewayPersistedState,
+	type GatewayStateLoadResult,
+	normalizeExperimentGroup,
+	parseGatewayMode,
+	type ResolvedGatewayConfig,
+	type RiskLevel,
 } from "./types";
 
 const RISK_LEVELS: readonly RiskLevel[] = ["L0", "L1", "L2", "L3", "L4"];
@@ -56,6 +61,8 @@ export function defaultGatewayConfig(
 	configPath?: string,
 ): ResolvedGatewayConfig {
 	return {
+		version: 1,
+		mode: "off",
 		enabled: false,
 		denyPatterns: [],
 		askHumanPatterns: [],
@@ -68,8 +75,134 @@ export function defaultGatewayConfig(
 			...(configPath ? { path: configPath } : {}),
 			loaded: false,
 			warnings: [],
+			modeSource: "default",
 		},
 	};
+}
+
+/** State file written by the mobile control plane (mode + experiment group). */
+export function resolveGatewayStatePath(
+	options: { env?: NodeJS.ProcessEnv } = {},
+): string {
+	const env = options.env ?? process.env;
+	const override = env.CLINE_HUB_GATEWAY_STATE?.trim();
+	if (override) return override;
+	const hubHome =
+		env.CLINE_HUB_HOME?.trim() || path.join(os.homedir(), ".cline-hub");
+	return path.join(hubHome, "gateway-state.json");
+}
+
+export function loadGatewayState(
+	options: { path?: string; env?: NodeJS.ProcessEnv } = {},
+): GatewayStateLoadResult {
+	const statePath =
+		options.path ?? resolveGatewayStatePath({ env: options.env });
+	let text: string;
+	try {
+		text = fs.readFileSync(statePath, "utf8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (code === "ENOENT") {
+			return { path: statePath, loaded: false, warnings: [] };
+		}
+		return {
+			path: statePath,
+			loaded: false,
+			error: error instanceof Error ? error.message : String(error),
+			warnings: [],
+		};
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch (error) {
+		return {
+			path: statePath,
+			loaded: false,
+			error: `invalid JSON: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+			warnings: [],
+		};
+	}
+	const record = asRecord(parsed);
+	if (!record) {
+		return {
+			path: statePath,
+			loaded: false,
+			error: "gateway state must be a JSON object",
+			warnings: [],
+		};
+	}
+	const warnings: string[] = [];
+	const mode = parseGatewayMode(record.mode);
+	if (!mode) {
+		return {
+			path: statePath,
+			loaded: false,
+			error: `mode must be one of off, shadow, active (got ${JSON.stringify(
+				record.mode,
+			)})`,
+			warnings,
+		};
+	}
+	let experimentGroup: string | undefined;
+	if (record.experimentGroup !== undefined) {
+		const normalized = normalizeExperimentGroup(record.experimentGroup);
+		if (normalized.ok) {
+			experimentGroup = normalized.value;
+		} else {
+			warnings.push(
+				"gateway state experimentGroup must be a single-line string of at most 64 characters",
+			);
+		}
+	}
+	const state: GatewayPersistedState = {
+		version: 1,
+		mode,
+		...(experimentGroup ? { experimentGroup } : {}),
+		...(typeof record.updatedAt === "string"
+			? { updatedAt: record.updatedAt }
+			: {}),
+		...(typeof record.updatedBy === "string"
+			? { updatedBy: record.updatedBy }
+			: {}),
+	};
+	return { path: statePath, loaded: true, state, warnings };
+}
+
+export function saveGatewayState(
+	state: GatewayPersistedState,
+	options: { path?: string; env?: NodeJS.ProcessEnv } = {},
+): { ok: true; path: string } | { ok: false; path: string; error: string } {
+	const statePath =
+		options.path ?? resolveGatewayStatePath({ env: options.env });
+	const tempPath = `${statePath}.${process.pid}.${Date.now()}.tmp`;
+	try {
+		fs.mkdirSync(path.dirname(statePath), { recursive: true });
+		fs.writeFileSync(tempPath, `${JSON.stringify(state, null, 2)}\n`, {
+			encoding: "utf8",
+			mode: 0o600,
+		});
+		fs.renameSync(tempPath, statePath);
+		try {
+			fs.chmodSync(statePath, 0o600);
+		} catch {
+			// Best-effort permission tightening (e.g. filesystems without chmod).
+		}
+		return { ok: true, path: statePath };
+	} catch (error) {
+		try {
+			fs.rmSync(tempPath, { force: true });
+		} catch {
+			// ignore cleanup failures
+		}
+		return {
+			ok: false,
+			path: statePath,
+			error: error instanceof Error ? error.message : String(error),
+		};
+	}
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -279,14 +412,40 @@ export function parseGatewayConfig(
 	}
 	const warnings = defaults.source.warnings;
 	const config = record as GatewayConfigFile;
-	const enabled =
-		typeof config.enabled === "boolean" ? config.enabled : defaults.enabled;
+	let version = defaults.version;
+	if (config.version !== undefined) {
+		const parsedVersion = asFiniteNumber(config.version);
+		if (parsedVersion !== undefined && parsedVersion > 0) {
+			version = Math.floor(parsedVersion);
+		} else {
+			warnings.push("version must be a positive number");
+		}
+	}
+	let mode: GatewayMode = defaults.mode;
+	if (config.mode !== undefined) {
+		const parsedMode = parseGatewayMode(config.mode);
+		if (parsedMode) {
+			mode = parsedMode;
+		} else {
+			warnings.push(
+				"mode must be one of off, shadow, active; falling back to enabled",
+			);
+		}
+	}
+	if (config.mode === undefined || !parseGatewayMode(config.mode)) {
+		if (typeof config.enabled === "boolean") {
+			mode = config.enabled ? "active" : "off";
+		}
+	}
+	const enabled = mode !== "off";
 	const allowedHosts = Array.isArray(config.allowedHosts)
 		? config.allowedHosts
 				.map((host) => asNonEmptyString(host))
 				.filter((host): host is string => Boolean(host))
 		: defaults.allowedHosts;
 	return {
+		version,
+		mode,
 		enabled,
 		denyPatterns: compileStringList(config.denyPatterns, "deny", warnings),
 		askHumanPatterns: compileStringList(
@@ -303,6 +462,7 @@ export function parseGatewayConfig(
 			...(source?.path ? { path: source.path } : {}),
 			loaded: true,
 			warnings,
+			modeSource: "config",
 		},
 	};
 }
@@ -311,11 +471,50 @@ function applyEnvEnabledOverride(
 	config: ResolvedGatewayConfig,
 	env: NodeJS.ProcessEnv,
 ): ResolvedGatewayConfig {
+	const envModeRaw = env.CLINE_HUB_GATEWAY_MODE?.trim();
+	if (envModeRaw) {
+		const envMode = parseGatewayMode(envModeRaw);
+		if (envMode) {
+			config.mode = envMode;
+			config.enabled = envMode !== "off";
+			config.source.modeSource = "env";
+			return config;
+		}
+		config.source.warnings.push(
+			`CLINE_HUB_GATEWAY_MODE must be one of off, shadow, active (got ${JSON.stringify(
+				envModeRaw,
+			)}); ignoring`,
+		);
+	}
 	const envEnabled = env.CLINE_HUB_GATEWAY_ENABLED?.trim().toLowerCase();
 	if (envEnabled === "1" || envEnabled === "true") {
+		config.mode = "active";
 		config.enabled = true;
+		config.source.modeSource = "env";
 	} else if (envEnabled === "0" || envEnabled === "false") {
+		config.mode = "off";
 		config.enabled = false;
+		config.source.modeSource = "env";
+	}
+	return config;
+}
+
+/** Normalizes hand-built configs (tests/embedders) so mode and enabled agree. */
+export function normalizeGatewayConfigMode(
+	config: ResolvedGatewayConfig,
+): ResolvedGatewayConfig {
+	if (config.version === undefined || !(config.version > 0)) {
+		config.version = 1;
+	}
+	if (config.mode === undefined) {
+		config.mode = config.enabled ? "active" : "off";
+	} else if (config.mode === "off" && config.enabled) {
+		// Existing callers used `{...defaultGatewayConfig(), enabled: true}`.
+		config.mode = "active";
+	}
+	config.enabled = config.mode !== "off";
+	if (!config.source.modeSource) {
+		config.source.modeSource = config.source.loaded ? "config" : "default";
 	}
 	return config;
 }
@@ -332,10 +531,7 @@ export function loadGatewayConfig(
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException)?.code;
 		if (code === "ENOENT") {
-			return applyEnvEnabledOverride(
-				defaultGatewayConfig(configPath),
-				env,
-			);
+			return applyEnvEnabledOverride(defaultGatewayConfig(configPath), env);
 		}
 		const config = defaultGatewayConfig(configPath);
 		config.source.error =

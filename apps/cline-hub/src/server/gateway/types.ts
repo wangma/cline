@@ -18,6 +18,39 @@ export type GatewayAction =
 	| "ask_ai"
 	| "ask_human";
 
+export const GATEWAY_MODES = ["off", "shadow", "active"] as const;
+
+/** Device-level runtime mode. See docs/CLINE_MOBILE_AI_APPROVAL.md §14. */
+export type GatewayMode = (typeof GATEWAY_MODES)[number];
+
+export type GatewayModeSource = "state" | "lock" | "env" | "config" | "default";
+
+export function parseGatewayMode(value: unknown): GatewayMode | undefined {
+	if (typeof value !== "string") return undefined;
+	const normalized = value.trim().toLowerCase();
+	return (GATEWAY_MODES as readonly string[]).includes(normalized)
+		? (normalized as GatewayMode)
+		: undefined;
+}
+
+export function defaultExperimentGroup(mode: GatewayMode): string {
+	if (mode === "off") return "control";
+	if (mode === "shadow") return "shadow";
+	return "treatment";
+}
+
+export function normalizeExperimentGroup(
+	value: unknown,
+): { ok: true; value: string | undefined } | { ok: false } {
+	if (value === undefined || value === null)
+		return { ok: true, value: undefined };
+	if (typeof value !== "string") return { ok: false };
+	const trimmed = value.trim();
+	if (!trimmed) return { ok: true, value: undefined };
+	if (trimmed.length > 64 || /[\r\n\t]/.test(trimmed)) return { ok: false };
+	return { ok: true, value: trimmed };
+}
+
 export type GatewayConstraintKind =
 	| "workspace_only"
 	| "network_allowlist"
@@ -120,6 +153,8 @@ export interface GatewayLimitsConfig {
 
 export interface GatewayConfigFile {
 	version?: number;
+	/** Canonical mode; takes precedence over legacy `enabled`. */
+	mode?: GatewayMode;
 	enabled?: boolean;
 	denyPatterns?: string[];
 	askHumanPatterns?: string[];
@@ -131,6 +166,9 @@ export interface GatewayConfigFile {
 }
 
 export interface ResolvedGatewayConfig {
+	version: number;
+	mode: GatewayMode;
+	/** Derived compatibility flag: true whenever mode is shadow or active. */
 	enabled: boolean;
 	denyPatterns: RegExp[];
 	askHumanPatterns: RegExp[];
@@ -156,7 +194,24 @@ export interface ResolvedGatewayConfig {
 		loaded: boolean;
 		error?: string;
 		warnings: string[];
+		modeSource?: Exclude<GatewayModeSource, "state" | "lock">;
 	};
+}
+
+export interface GatewayPersistedState {
+	version: 1;
+	mode: GatewayMode;
+	experimentGroup?: string;
+	updatedAt?: string;
+	updatedBy?: string;
+}
+
+export interface GatewayStateLoadResult {
+	path: string;
+	loaded: boolean;
+	state?: GatewayPersistedState;
+	error?: string;
+	warnings: string[];
 }
 
 export interface GrayAnalysis {
@@ -249,6 +304,13 @@ export interface AcceptanceResult {
 
 export interface GatewayStatusPayload {
 	enabled: boolean;
+	mode: GatewayMode;
+	modeSource: GatewayModeSource;
+	locked: boolean;
+	experimentGroup: string;
+	configVersion: number;
+	statePath?: string;
+	persistError?: string;
 	configPath?: string;
 	configLoaded: boolean;
 	configError?: string;
@@ -264,6 +326,12 @@ export interface GatewayStatusPayload {
 export interface GatewayAuditRecord {
 	id: string;
 	timestamp: string;
+	mode?: GatewayMode;
+	experimentGroup?: string;
+	configVersion?: number;
+	legacyDecision?: string;
+	legacyReason?: string;
+	shadow?: boolean;
 	sessionId: string;
 	platform: string;
 	toolName: string;
@@ -300,4 +368,29 @@ export interface GatewayAuditRecord {
 		level: RiskLevel;
 		categories: string[];
 	}>;
+}
+
+/** Control-plane audit entry appended alongside approval audit records. */
+export interface GatewayModeAuditRecord {
+	type: "gateway_mode_changed";
+	id: string;
+	timestamp: string;
+	previousMode: GatewayMode;
+	mode: GatewayMode;
+	experimentGroup: string;
+	configVersion: number;
+	updatedBy: string;
+	locked?: boolean;
+	persistError?: string;
+}
+
+export type GatewayAuditEntry = GatewayAuditRecord | GatewayModeAuditRecord;
+
+export interface GatewayModeChangeResult {
+	changed: boolean;
+	previousMode: GatewayMode;
+	mode: GatewayMode;
+	experimentGroup: string;
+	persisted: boolean;
+	persistError?: string;
 }

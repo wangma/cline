@@ -1,9 +1,16 @@
 import { randomUUID } from "node:crypto";
+import { logGatewayModeChange } from "../activity-log";
 import type { ApprovalMode, ParsedCommand } from "../approval-policy";
 import { runAcceptanceChecks } from "./acceptance";
 import { appendAuditRecord, resolveAuditPath } from "./audit";
 import { classifyCommand, mergeClassifications } from "./classify";
-import { loadGatewayConfig } from "./config";
+import {
+	loadGatewayConfig,
+	loadGatewayState,
+	normalizeGatewayConfigMode,
+	resolveGatewayStatePath,
+	saveGatewayState,
+} from "./config";
 import { runJudge } from "./judge";
 import { probeEnvironment } from "./probe";
 import { GatewayTicketStore, resolveTicketStorePath } from "./tickets";
@@ -12,7 +19,6 @@ import type {
 	CommandClassification,
 	EnvironmentProbeResult,
 	GatewayAction,
-	GatewayAuditRecord,
 	GatewayConstraint,
 	GatewayContext,
 	GatewayStatusPayload,
@@ -21,6 +27,17 @@ import type {
 	JudgeOutcome,
 	ResolvedGatewayConfig,
 	RiskLevel,
+} from "./types";
+import {
+	defaultExperimentGroup,
+	type GatewayAuditRecord,
+	type GatewayMode,
+	type GatewayModeAuditRecord,
+	type GatewayModeChangeResult,
+	type GatewayModeSource,
+	type GatewayPersistedState,
+	normalizeExperimentGroup,
+	parseGatewayMode,
 } from "./types";
 
 export * from "./acceptance";
@@ -44,6 +61,8 @@ export interface GatewayRuntimeOptions {
 	audit?: boolean;
 	auditPath?: string;
 	ticketStorePath?: string | null;
+	/** Set to null to disable reading/writing the mobile control state file. */
+	statePath?: string | null;
 }
 
 export interface GatewayEvaluateInput {
@@ -78,6 +97,12 @@ export interface GatewayAuditInput {
 	workspaceRoot: string;
 	cwd: string;
 	approvalMode: ApprovalMode;
+	mode?: GatewayMode;
+	experimentGroup?: string;
+	configVersion?: number;
+	legacyDecision?: string;
+	legacyReason?: string;
+	shadow?: boolean;
 	verdict: GatewayVerdict;
 	commands: string[];
 	finalDecision: GatewayAction;
@@ -127,6 +152,16 @@ export function buildGatewayAuditRecord(
 	return {
 		id: input.id ?? randomUUID(),
 		timestamp: (input.now ?? new Date()).toISOString(),
+		...(input.mode ? { mode: input.mode } : {}),
+		...(input.experimentGroup
+			? { experimentGroup: input.experimentGroup }
+			: {}),
+		...(input.configVersion !== undefined
+			? { configVersion: input.configVersion }
+			: {}),
+		...(input.legacyDecision ? { legacyDecision: input.legacyDecision } : {}),
+		...(input.legacyReason ? { legacyReason: input.legacyReason } : {}),
+		...(input.shadow ? { shadow: true } : {}),
 		sessionId: input.sessionId,
 		platform: input.platform,
 		toolName: input.toolName,
@@ -147,7 +182,7 @@ export function buildGatewayAuditRecord(
 		origin: verdict.origin,
 		...(verdict.gray ? { gray: true } : {}),
 		...(verdict.judge ? { judge: verdict.judge } : {}),
-		...(input.ticketId ?? verdict.ticketId
+		...((input.ticketId ?? verdict.ticketId)
 			? { ticketId: input.ticketId ?? verdict.ticketId }
 			: {}),
 		commands: input.commands,
@@ -172,11 +207,20 @@ export class GatewayRuntime {
 	private readonly commandsInSession: Record<string, number> = {};
 	private lastEnvironment: EnvironmentProbeResult | undefined;
 	private lastAcceptance: AcceptanceResult | undefined;
+	private modeValue: GatewayMode;
+	private modeSourceValue: GatewayModeSource;
+	private readonly lockedValue: boolean;
+	private readonly statePathValue: string | null;
+	private persistedState: GatewayPersistedState | undefined;
+	private persistErrorValue: string | undefined;
+	private readonly envGroup: string | undefined;
+	private readonly stateWarnings: string[];
 
 	constructor(options: GatewayRuntimeOptions = {}) {
 		this.env = options.env ?? process.env;
-		this.resolvedConfig =
-			options.config ?? loadGatewayConfig({ env: this.env });
+		this.resolvedConfig = normalizeGatewayConfigMode(
+			options.config ?? loadGatewayConfig({ env: this.env }),
+		);
 		this.now = options.now ?? (() => new Date());
 		this.fetchImpl = options.fetchImpl;
 		this.probe = options.probe ?? probeEnvironment;
@@ -190,6 +234,41 @@ export class GatewayRuntime {
 					: resolveTicketStorePath(this.env),
 			now: () => this.now().getTime(),
 		});
+		this.lockedValue = isLockedEnv(this.env);
+		this.statePathValue =
+			options.statePath === null
+				? null
+				: (options.statePath ?? resolveGatewayStatePath({ env: this.env }));
+		const envGroup = normalizeExperimentGroup(this.env.CLINE_HUB_GATEWAY_GROUP);
+		this.envGroup = envGroup.ok && envGroup.value ? envGroup.value : undefined;
+		this.stateWarnings = [];
+		let persistedState: GatewayPersistedState | undefined;
+		if (!this.lockedValue && this.statePathValue) {
+			const loaded = loadGatewayState({ path: this.statePathValue });
+			this.stateWarnings.push(...loaded.warnings);
+			if (loaded.error) {
+				this.stateWarnings.push(`gateway state ignored: ${loaded.error}`);
+			}
+			if (loaded.loaded && loaded.state) persistedState = loaded.state;
+		}
+		this.persistedState = persistedState;
+		if (this.lockedValue) {
+			this.modeValue = this.resolvedConfig.mode;
+			this.modeSourceValue = "lock";
+		} else if (persistedState?.mode) {
+			this.modeValue = persistedState.mode;
+			this.modeSourceValue = "state";
+		} else {
+			this.modeValue = this.resolvedConfig.mode;
+			this.modeSourceValue =
+				this.resolvedConfig.source.modeSource === "env"
+					? "env"
+					: this.resolvedConfig.source.modeSource === "config"
+						? "config"
+						: "default";
+		}
+		this.resolvedConfig.mode = this.modeValue;
+		this.resolvedConfig.enabled = this.modeValue !== "off";
 	}
 
 	get config(): ResolvedGatewayConfig {
@@ -197,19 +276,171 @@ export class GatewayRuntime {
 	}
 
 	get enabled(): boolean {
-		return this.resolvedConfig.enabled;
+		return this.modeValue !== "off";
 	}
 
-	recordAudit(
-		record: GatewayAuditRecord,
-	): { ok: boolean; path: string; error?: string } {
+	get mode(): GatewayMode {
+		return this.modeValue;
+	}
+
+	get modeSource(): GatewayModeSource {
+		return this.modeSourceValue;
+	}
+
+	get locked(): boolean {
+		return this.lockedValue;
+	}
+
+	get configVersion(): number {
+		return this.resolvedConfig.version;
+	}
+
+	get experimentGroup(): string {
+		if (this.lockedValue) {
+			return this.envGroup ?? defaultExperimentGroup(this.modeValue);
+		}
+		return (
+			this.persistedState?.experimentGroup ??
+			this.envGroup ??
+			defaultExperimentGroup(this.modeValue)
+		);
+	}
+
+	get statePath(): string | undefined {
+		return this.statePathValue ?? undefined;
+	}
+
+	get persistError(): string | undefined {
+		return this.persistErrorValue;
+	}
+
+	recordAudit(record: GatewayAuditRecord): {
+		ok: boolean;
+		path: string;
+		error?: string;
+	} {
 		if (!this.auditEnabled) return { ok: true, path: this.auditPath };
 		return appendAuditRecord(record, { path: this.auditPath });
+	}
+
+	/**
+	 * Applies a mode/group change immediately in memory, then persists it to
+	 * gateway-state.json. Persistence failures never undo an emergency off.
+	 */
+	setMode(
+		modeInput: unknown,
+		options: { experimentGroup?: string | null; updatedBy?: string } = {},
+	): GatewayModeChangeResult {
+		const mode = parseGatewayMode(modeInput);
+		if (!mode) {
+			throw gatewayControlError(
+				"invalid_mode",
+				"mode must be one of off, shadow, active",
+			);
+		}
+		if (this.lockedValue) {
+			throw gatewayControlError(
+				"gateway_locked",
+				"gateway mode is locked by CLINE_HUB_GATEWAY_LOCK",
+			);
+		}
+		let nextGroup: string | undefined;
+		if (options.experimentGroup === undefined) {
+			nextGroup = this.persistedState?.experimentGroup;
+		} else if (
+			options.experimentGroup === null ||
+			options.experimentGroup.trim() === ""
+		) {
+			nextGroup = undefined;
+		} else {
+			const normalized = normalizeExperimentGroup(options.experimentGroup);
+			if (!normalized.ok || !normalized.value) {
+				throw gatewayControlError(
+					"invalid_experiment_group",
+					"experimentGroup must be a single-line string of at most 64 characters",
+				);
+			}
+			nextGroup = normalized.value;
+		}
+		const previousMode = this.modeValue;
+		const previousGroup = this.experimentGroup;
+		const nextState: GatewayPersistedState = {
+			version: 1,
+			mode,
+			...(nextGroup ? { experimentGroup: nextGroup } : {}),
+			updatedAt: this.now().toISOString(),
+			updatedBy: options.updatedBy?.trim() || "unknown",
+		};
+		this.modeValue = mode;
+		this.resolvedConfig.mode = mode;
+		this.resolvedConfig.enabled = mode !== "off";
+		this.modeSourceValue = "state";
+		this.persistedState = nextState;
+		let persisted = false;
+		let persistError: string | undefined;
+		if (this.statePathValue) {
+			const saved = saveGatewayState(nextState, {
+				path: this.statePathValue,
+			});
+			if (saved.ok) {
+				persisted = true;
+				this.persistErrorValue = undefined;
+			} else {
+				persistError = saved.error;
+				this.persistErrorValue = saved.error;
+			}
+		} else {
+			persistError = "state file disabled";
+			this.persistErrorValue = persistError;
+		}
+		const changed =
+			previousMode !== mode || previousGroup !== this.experimentGroup;
+		const auditRecord: GatewayModeAuditRecord = {
+			type: "gateway_mode_changed",
+			id: randomUUID(),
+			timestamp: this.now().toISOString(),
+			previousMode,
+			mode,
+			experimentGroup: this.experimentGroup,
+			configVersion: this.configVersion,
+			updatedBy: nextState.updatedBy ?? "unknown",
+			locked: false,
+			...(persistError ? { persistError } : {}),
+		};
+		try {
+			if (this.auditEnabled) {
+				appendAuditRecord(auditRecord, { path: this.auditPath });
+			}
+		} catch {
+			// Audit writes are best-effort.
+		}
+		try {
+			logGatewayModeChange({
+				timestamp: this.now(),
+				previousMode,
+				mode,
+				experimentGroup: this.experimentGroup,
+				configVersion: this.configVersion,
+				updatedBy: nextState.updatedBy ?? "unknown",
+				...(persistError ? { persistError } : {}),
+			});
+		} catch {
+			// Daily activity logs are best-effort too.
+		}
+		return {
+			changed,
+			previousMode,
+			mode,
+			experimentGroup: this.experimentGroup,
+			persisted,
+			...(persistError ? { persistError } : {}),
+		};
 	}
 
 	private probeEnvironmentNow(
 		workspaceRoot: string,
 		config: ResolvedGatewayConfig,
+		storeResult = true,
 	): EnvironmentProbeResult {
 		let result: EnvironmentProbeResult;
 		try {
@@ -231,14 +462,14 @@ export class GatewayRuntime {
 				],
 			};
 		}
-		this.lastEnvironment = result;
+		if (storeResult) this.lastEnvironment = result;
 		return result;
 	}
 
 	/** Creates a bounded reuse ticket after a human approved an L2 command. */
 	createTicket(input: GatewayTicketRequest): GatewayTicket | undefined {
 		const config = this.resolvedConfig;
-		if (!config.enabled) return undefined;
+		if (this.modeValue !== "active") return undefined;
 		if (input.level === "L3" || input.level === "L4") return undefined;
 		const normalizedCommand = normalizeTicketCommand(input.command);
 		if (!normalizedCommand) return undefined;
@@ -280,6 +511,8 @@ export class GatewayRuntime {
 
 	async evaluate(input: GatewayEvaluateInput): Promise<GatewayEvaluation> {
 		const config = input.config ?? this.resolvedConfig;
+		const mode = this.modeValue;
+		const shadow = mode === "shadow";
 		const context: GatewayContext = {
 			...input.context,
 			allowedHosts: input.context.allowedHosts ?? config.allowedHosts,
@@ -296,7 +529,7 @@ export class GatewayRuntime {
 		);
 		const reasons = [...classification.reasons];
 		const constraints: GatewayConstraint[] = [...classification.constraints];
-		if (!config.enabled) {
+		if (mode === "off" || !config.enabled) {
 			return {
 				verdict: {
 					decision: "ask_human",
@@ -316,7 +549,9 @@ export class GatewayRuntime {
 			};
 		}
 		const sessionCount = (this.commandsInSession[input.sessionId] ?? 0) + 1;
-		this.commandsInSession[input.sessionId] = sessionCount;
+		if (!shadow) {
+			this.commandsInSession[input.sessionId] = sessionCount;
+		}
 
 		let effectiveLevel: RiskLevel = classification.level;
 		let decision: GatewayAction;
@@ -367,8 +602,7 @@ export class GatewayRuntime {
 			if (riskRank(effectiveLevel) >= riskRank("L3")) {
 				decision = effectiveLevel === "L4" ? "deny" : "ask_human";
 			} else {
-				decision =
-					constraints.length > 0 ? "allow_with_constraints" : "allow";
+				decision = constraints.length > 0 ? "allow_with_constraints" : "allow";
 			}
 		} else if (riskRank(effectiveLevel) <= riskRank("L1")) {
 			decision = constraints.length > 0 ? "allow_with_constraints" : "allow";
@@ -382,10 +616,15 @@ export class GatewayRuntime {
 				const normalizedCommand = commandStrings
 					.map(normalizeTicketCommand)
 					.join(" ");
-				const ticket = this.tickets.consume({
-					sessionId: input.sessionId,
-					normalizedCommand,
-				});
+				const ticket = shadow
+					? this.tickets.peek({
+							sessionId: input.sessionId,
+							normalizedCommand,
+						})
+					: this.tickets.consume({
+							sessionId: input.sessionId,
+							normalizedCommand,
+						});
 				if (ticket) {
 					decision = "allow";
 					origin = "ticket";
@@ -431,6 +670,7 @@ export class GatewayRuntime {
 			environment = this.probeEnvironmentNow(
 				context.workspaceRoot || context.cwd,
 				config,
+				!shadow,
 			);
 			if (!environment.ok) {
 				decision = "ask_human";
@@ -481,21 +721,26 @@ export class GatewayRuntime {
 	status(): GatewayStatusPayload {
 		const config = this.resolvedConfig;
 		return {
-			enabled: config.enabled,
+			enabled: this.modeValue !== "off",
+			mode: this.modeValue,
+			modeSource: this.modeSourceValue,
+			locked: this.lockedValue,
+			experimentGroup: this.experimentGroup,
+			configVersion: config.version,
+			...(this.statePathValue ? { statePath: this.statePathValue } : {}),
+			...(this.persistErrorValue
+				? { persistError: this.persistErrorValue }
+				: {}),
 			...(config.source.path ? { configPath: config.source.path } : {}),
 			configLoaded: config.source.loaded,
 			...(config.source.error ? { configError: config.source.error } : {}),
-			configWarnings: [...config.source.warnings],
+			configWarnings: [...config.source.warnings, ...this.stateWarnings],
 			judgeStage: config.judge.stage,
 			auditPath: this.auditPath,
 			tickets: this.tickets.counts(),
 			commandsInSession: { ...this.commandsInSession },
-			...(this.lastEnvironment
-				? { environment: this.lastEnvironment }
-				: {}),
-			...(this.lastAcceptance
-				? { lastAcceptance: this.lastAcceptance }
-				: {}),
+			...(this.lastEnvironment ? { environment: this.lastEnvironment } : {}),
+			...(this.lastAcceptance ? { lastAcceptance: this.lastAcceptance } : {}),
 		};
 	}
 }
@@ -503,7 +748,11 @@ export class GatewayRuntime {
 function resolveJudgeOutcome(
 	config: ResolvedGatewayConfig,
 	judge: JudgeOutcome,
-): { decision: GatewayAction; origin: GatewayVerdict["origin"]; reason?: string } {
+): {
+	decision: GatewayAction;
+	origin: GatewayVerdict["origin"];
+	reason?: string;
+} {
 	if (judge.error) {
 		return {
 			decision: "ask_human",
@@ -553,6 +802,17 @@ function resolveJudgeOutcome(
 	};
 }
 
+function isLockedEnv(env: NodeJS.ProcessEnv): boolean {
+	const raw = env.CLINE_HUB_GATEWAY_LOCK?.trim().toLowerCase();
+	return raw === "1" || raw === "true";
+}
+
+function gatewayControlError(code: string, message: string): Error {
+	const error = new Error(message) as Error & { code?: string };
+	error.code = code;
+	return error;
+}
+
 let defaultRuntime: GatewayRuntime | undefined;
 
 /** Lazily-created process-wide runtime used by the hub approval wiring. */
@@ -571,5 +831,3 @@ export function reloadGatewayRuntime(
 	defaultRuntime = new GatewayRuntime(options);
 	return defaultRuntime;
 }
-
-

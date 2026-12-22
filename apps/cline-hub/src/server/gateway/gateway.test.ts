@@ -8,8 +8,9 @@ import {
 	GatewayRuntime,
 	type GatewayRuntimeOptions,
 	type JudgeOutcome,
+	readAuditEntries,
 	readAuditRecords,
-	runJudge,
+	type runJudge,
 } from "./index";
 import type { EnvironmentProbeResult, GatewayContext } from "./types";
 
@@ -61,6 +62,7 @@ function runtimeWith(
 		config: { ...defaultGatewayConfig(), enabled: true, ...configOverrides },
 		audit: false,
 		ticketStorePath: null,
+		statePath: null,
 		probe: okProbe,
 		...options,
 	});
@@ -75,6 +77,7 @@ describe("GatewayRuntime.evaluate", () => {
 			config: defaultGatewayConfig(),
 			audit: false,
 			ticketStorePath: null,
+			statePath: null,
 		});
 		const evaluation = await runtime.evaluate({
 			sessionId: "s1",
@@ -377,8 +380,159 @@ describe("GatewayRuntime.evaluate", () => {
 		});
 		const status = runtime.status();
 		expect(status.enabled).toBe(true);
+		expect(status.mode).toBe("active");
+		expect(status.modeSource).toBe("default");
 		expect(status.judgeStage).toBe("shadow");
 		expect(status.commandsInSession.s1).toBe(1);
 		expect(status.environment?.ok).toBe(true);
+	});
+
+	it("shadow mode records counterfactual verdicts without consuming session counts or tickets", async () => {
+		const runtime = runtimeWith({ mode: "shadow" });
+		const evaluation = await runtime.evaluate({
+			sessionId: "s1",
+			approvalMode: "safe-commands",
+			commands: [shell("ls -la")],
+			context,
+		});
+		expect(["allow", "allow_with_constraints"]).toContain(
+			evaluation.verdict.decision,
+		);
+		const status = runtime.status();
+		expect(status.mode).toBe("shadow");
+		expect(status.enabled).toBe(true);
+		expect(status.commandsInSession.s1).toBeUndefined();
+		expect(status.environment).toBeUndefined();
+	});
+
+	it("shadow mode peeks at approval tickets without consuming them", async () => {
+		const runtime = runtimeWith();
+		const command = "echo $(whoami)";
+		expect(
+			runtime.createTicket({
+				sessionId: "s1",
+				command,
+				level: "L2",
+				reason: "approved by operator",
+			}),
+		).toBeTruthy();
+		runtime.setMode("shadow");
+		const evaluation = await runtime.evaluate({
+			sessionId: "s1",
+			approvalMode: "safe-commands",
+			commands: [shell(command)],
+			context,
+		});
+		expect(evaluation.verdict.decision).toBe("allow");
+		expect(evaluation.verdict.origin).toBe("ticket");
+		expect(runtime.tickets.list("s1")[0]?.uses).toBe(0);
+	});
+
+	it("persists mode/group, lets state override env enabled, and honors the lock", () => {
+		const dir = tempDir();
+		const statePath = path.join(dir, "gateway-state.json");
+		const auditPath = path.join(dir, "audit.jsonl");
+		const env = {
+			CLINE_HUB_GATEWAY_ENABLED: "1",
+			CLINE_HUB_GATEWAY_CONFIG: path.join(dir, "missing.json"),
+		};
+		const runtime = new GatewayRuntime({
+			env,
+			auditPath,
+			ticketStorePath: null,
+			statePath,
+		});
+		expect(runtime.mode).toBe("active");
+		expect(runtime.modeSource).toBe("env");
+		expect(runtime.experimentGroup).toBe("treatment");
+
+		const result = runtime.setMode("shadow", {
+			experimentGroup: "group-a",
+			updatedBy: "mobile",
+		});
+		expect(result).toMatchObject({
+			changed: true,
+			previousMode: "active",
+			mode: "shadow",
+			experimentGroup: "group-a",
+			persisted: true,
+		});
+		expect(runtime.status()).toMatchObject({
+			mode: "shadow",
+			modeSource: "state",
+			experimentGroup: "group-a",
+			configVersion: 1,
+			locked: false,
+		});
+		expect(JSON.parse(fs.readFileSync(statePath, "utf8"))).toMatchObject({
+			mode: "shadow",
+			experimentGroup: "group-a",
+			updatedBy: "mobile",
+		});
+		const entries = readAuditEntries({ path: auditPath });
+		expect(entries).toHaveLength(1);
+		expect(entries[0]).toMatchObject({
+			type: "gateway_mode_changed",
+			previousMode: "active",
+			mode: "shadow",
+			experimentGroup: "group-a",
+			updatedBy: "mobile",
+		});
+
+		const restarted = new GatewayRuntime({
+			env,
+			auditPath,
+			ticketStorePath: null,
+			statePath,
+		});
+		expect(restarted.mode).toBe("shadow");
+		expect(restarted.modeSource).toBe("state");
+		expect(restarted.experimentGroup).toBe("group-a");
+		expect(
+			restarted.createTicket({
+				sessionId: "s1",
+				command: "ls",
+				level: "L1",
+				reason: "shadow should not create tickets",
+			}),
+		).toBeUndefined();
+
+		const locked = new GatewayRuntime({
+			env: { ...env, CLINE_HUB_GATEWAY_LOCK: "1" },
+			auditPath,
+			ticketStorePath: null,
+			statePath,
+		});
+		expect(locked.mode).toBe("active");
+		expect(locked.modeSource).toBe("lock");
+		expect(locked.locked).toBe(true);
+		expect(() => locked.setMode("off")).toThrow(/locked/);
+		try {
+			locked.setMode("off");
+		} catch (error) {
+			expect((error as { code?: string }).code).toBe("gateway_locked");
+		}
+	});
+
+	it("keeps an emergency off in memory even when the state file cannot be written", () => {
+		const dir = tempDir();
+		const blocker = path.join(dir, "not-a-directory");
+		fs.writeFileSync(blocker, "x", "utf8");
+		const runtime = new GatewayRuntime({
+			env: {
+				CLINE_HUB_GATEWAY_ENABLED: "1",
+				CLINE_HUB_GATEWAY_CONFIG: path.join(dir, "missing.json"),
+			},
+			audit: false,
+			ticketStorePath: null,
+			statePath: path.join(blocker, "gateway-state.json"),
+		});
+		const result = runtime.setMode("off", { updatedBy: "mobile" });
+		expect(result.mode).toBe("off");
+		expect(result.persisted).toBe(false);
+		expect(result.persistError).toBeTruthy();
+		expect(runtime.mode).toBe("off");
+		expect(runtime.status().mode).toBe("off");
+		expect(runtime.status().persistError).toBeTruthy();
 	});
 });

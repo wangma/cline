@@ -1,8 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { redactAuditRecord } from "./redaction";
-import type { GatewayAuditRecord } from "./types";
+import { redactAuditRecord, redactSecrets } from "./redaction";
+import type {
+	GatewayAuditEntry,
+	GatewayAuditRecord,
+	GatewayModeAuditRecord,
+} from "./types";
 
 export function resolveAuditPath(env: NodeJS.ProcessEnv = process.env): string {
 	const override = env.CLINE_HUB_GATEWAY_AUDIT?.trim();
@@ -17,8 +21,37 @@ export function resolveAuditPath(env: NodeJS.ProcessEnv = process.env): string {
  * best-effort: a failure to write must never block an approval decision, so
  * callers receive the error instead of an exception.
  */
+function isModeAuditRecord(
+	record: GatewayAuditEntry,
+): record is GatewayModeAuditRecord {
+	return (record as GatewayModeAuditRecord).type === "gateway_mode_changed";
+}
+
+function redactAuditEntry(record: GatewayAuditEntry): GatewayAuditEntry {
+	if (isModeAuditRecord(record)) {
+		return {
+			...record,
+			experimentGroup: redactSecrets(record.experimentGroup),
+			updatedBy: redactSecrets(record.updatedBy),
+			...(record.persistError
+				? { persistError: redactSecrets(record.persistError) }
+				: {}),
+		};
+	}
+	const redacted = redactAuditRecord(record);
+	return {
+		...redacted,
+		...(redacted.legacyReason
+			? { legacyReason: redactSecrets(redacted.legacyReason) }
+			: {}),
+		...(redacted.experimentGroup
+			? { experimentGroup: redactSecrets(redacted.experimentGroup) }
+			: {}),
+	};
+}
+
 export function appendAuditRecord(
-	record: GatewayAuditRecord,
+	record: GatewayAuditEntry,
 	options: { path?: string; env?: NodeJS.ProcessEnv } = {},
 ): { ok: true; path: string } | { ok: false; path: string; error: string } {
 	const auditPath = options.path ?? resolveAuditPath(options.env);
@@ -26,7 +59,7 @@ export function appendAuditRecord(
 		fs.mkdirSync(path.dirname(auditPath), { recursive: true });
 		fs.appendFileSync(
 			auditPath,
-			`${JSON.stringify(redactAuditRecord(record))}\n`,
+			`${JSON.stringify(redactAuditEntry(record))}\n`,
 			"utf8",
 		);
 		return { ok: true, path: auditPath };
@@ -39,9 +72,9 @@ export function appendAuditRecord(
 	}
 }
 
-export function readAuditRecords(
+export function readAuditEntries(
 	options: { path?: string; env?: NodeJS.ProcessEnv; limit?: number } = {},
-): GatewayAuditRecord[] {
+): GatewayAuditEntry[] {
 	const auditPath = options.path ?? resolveAuditPath(options.env);
 	let text: string;
 	try {
@@ -49,16 +82,29 @@ export function readAuditRecords(
 	} catch {
 		return [];
 	}
-	const records: GatewayAuditRecord[] = [];
+	const records: GatewayAuditEntry[] = [];
 	for (const line of text.split(/\r?\n/)) {
 		const trimmed = line.trim();
 		if (!trimmed) continue;
 		try {
-			records.push(JSON.parse(trimmed) as GatewayAuditRecord);
+			records.push(JSON.parse(trimmed) as GatewayAuditEntry);
 		} catch {
 			// Skip corrupted lines rather than failing the whole read.
 		}
 	}
 	const limit = options.limit ?? 100;
+	return limit > 0 ? records.slice(-limit) : records;
+}
+
+/** Approval-only view kept backward compatible for existing callers/tests. */
+export function readAuditRecords(
+	options: { path?: string; env?: NodeJS.ProcessEnv; limit?: number } = {},
+): GatewayAuditRecord[] {
+	const limit = options.limit ?? 100;
+	// Fetch all entries first so `limit` counts approval records, not control events.
+	const entries = readAuditEntries({ ...options, limit: 0 });
+	const records = entries.filter(
+		(entry): entry is GatewayAuditRecord => !isModeAuditRecord(entry),
+	);
 	return limit > 0 ? records.slice(-limit) : records;
 }

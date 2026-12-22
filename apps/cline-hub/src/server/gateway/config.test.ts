@@ -5,8 +5,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
 	defaultGatewayConfig,
 	loadGatewayConfig,
+	loadGatewayState,
+	normalizeGatewayConfigMode,
 	parseGatewayConfig,
 	resolveGatewayConfigPath,
+	resolveGatewayStatePath,
+	saveGatewayState,
 } from "./config";
 
 const tempDirs: string[] = [];
@@ -38,9 +42,9 @@ describe("gateway config", () => {
 				env: { CLINE_HUB_GATEWAY_CONFIG: "/custom/gateway.json" },
 			}),
 		).toBe("/custom/gateway.json");
-		expect(
-			resolveGatewayConfigPath({ env: { CLINE_HUB_HOME: "/hub" } }),
-		).toBe(path.join("/hub", "gateway.json"));
+		expect(resolveGatewayConfigPath({ env: { CLINE_HUB_HOME: "/hub" } })).toBe(
+			path.join("/hub", "gateway.json"),
+		);
 	});
 
 	it("parses enabled flag, allow rules, patterns and judge config", () => {
@@ -64,21 +68,24 @@ describe("gateway config", () => {
 		expect(config.enabled).toBe(true);
 		expect(config.allowRules).toHaveLength(1);
 		expect(config.allowRules[0]?.pattern.test("npm test")).toBe(true);
-		expect(config.denyPatterns.some((pattern) => pattern.test("rm -rf /"))).toBe(
-			true,
-		);
+		expect(
+			config.denyPatterns.some((pattern) => pattern.test("rm -rf /")),
+		).toBe(true);
 		expect(config.limits.maxCommandsPerSession).toBe(30);
 		expect(config.limits.ticketMaxUses).toBe(4);
 		expect(config.judge.stage).toBe("shadow");
 		expect(config.judge.timeoutMs).toBe(1500);
-		expect(config.source).toMatchObject({ path: "/tmp/gateway.json", loaded: true });
+		expect(config.source).toMatchObject({
+			path: "/tmp/gateway.json",
+			loaded: true,
+		});
 	});
 
 	it("warns on invalid regex patterns without throwing", () => {
 		const config = parseGatewayConfig({ enabled: true, denyPatterns: ["(["] });
-		expect(config.source.warnings.some((warning) => warning.includes("deny"))).toBe(
-			true,
-		);
+		expect(
+			config.source.warnings.some((warning) => warning.includes("deny")),
+		).toBe(true);
 		expect(config.denyPatterns).toHaveLength(0);
 	});
 
@@ -145,5 +152,111 @@ describe("gateway config", () => {
 
 	it("uses a 3 second default judge timeout", () => {
 		expect(defaultGatewayConfig().judge.timeoutMs).toBe(3_000);
+	});
+
+	it("parses canonical mode/version and lets mode win over legacy enabled", () => {
+		const shadow = parseGatewayConfig({
+			version: 7,
+			mode: "shadow",
+			enabled: false,
+		});
+		expect(shadow.version).toBe(7);
+		expect(shadow.mode).toBe("shadow");
+		expect(shadow.enabled).toBe(true);
+
+		const active = parseGatewayConfig({ enabled: true });
+		expect(active.mode).toBe("active");
+		expect(active.enabled).toBe(true);
+
+		const off = parseGatewayConfig({ mode: "OFF", enabled: true });
+		expect(off.mode).toBe("off");
+		expect(off.enabled).toBe(false);
+
+		const defaults = defaultGatewayConfig();
+		expect(defaults.mode).toBe("off");
+		expect(defaults.version).toBe(1);
+	});
+
+	it("warns on an invalid mode and falls back to enabled", () => {
+		const config = parseGatewayConfig({ mode: "yolo", enabled: true });
+		expect(config.mode).toBe("active");
+		expect(
+			config.source.warnings.some((warning) => warning.includes("mode")),
+		).toBe(true);
+	});
+
+	it("supports CLINE_HUB_GATEWAY_MODE ahead of CLINE_HUB_GATEWAY_ENABLED", () => {
+		const config = loadGatewayConfig({
+			path: path.join(tempDir(), "gateway.json"),
+			env: {
+				CLINE_HUB_GATEWAY_MODE: "shadow",
+				CLINE_HUB_GATEWAY_ENABLED: "1",
+			},
+		});
+		expect(config.mode).toBe("shadow");
+		expect(config.enabled).toBe(true);
+		expect(config.source.modeSource).toBe("env");
+
+		const invalid = loadGatewayConfig({
+			path: path.join(tempDir(), "gateway.json"),
+			env: { CLINE_HUB_GATEWAY_MODE: "nope", CLINE_HUB_GATEWAY_ENABLED: "1" },
+		});
+		expect(invalid.mode).toBe("active");
+		expect(
+			invalid.source.warnings.some((warning) =>
+				warning.includes("CLINE_HUB_GATEWAY_MODE"),
+			),
+		).toBe(true);
+	});
+
+	it("normalizes hand-built mode/enabled combinations", () => {
+		const config = normalizeGatewayConfigMode({
+			...defaultGatewayConfig(),
+			enabled: true,
+		});
+		expect(config.mode).toBe("active");
+		expect(config.enabled).toBe(true);
+	});
+
+	it("loads and saves mobile control state with validation", () => {
+		const dir = tempDir();
+		const statePath = path.join(dir, "gateway-state.json");
+		expect(
+			resolveGatewayStatePath({ env: { CLINE_HUB_GATEWAY_STATE: statePath } }),
+		).toBe(statePath);
+		expect(resolveGatewayStatePath({ env: { CLINE_HUB_HOME: "/hub" } })).toBe(
+			path.join("/hub", "gateway-state.json"),
+		);
+
+		const saved = saveGatewayState(
+			{
+				version: 1,
+				mode: "shadow",
+				experimentGroup: "group-a",
+				updatedAt: "2026-12-23T01:30:00.000Z",
+				updatedBy: "mobile",
+			},
+			{ path: statePath },
+		);
+		expect(saved.ok).toBe(true);
+		const stat = fs.statSync(statePath);
+		expect(stat.mode & 0o777).toBe(0o600);
+		const loaded = loadGatewayState({ path: statePath });
+		expect(loaded.loaded).toBe(true);
+		expect(loaded.state).toMatchObject({
+			mode: "shadow",
+			experimentGroup: "group-a",
+			updatedBy: "mobile",
+		});
+
+		fs.writeFileSync(statePath, JSON.stringify({ mode: "yolo" }), "utf8");
+		const invalidMode = loadGatewayState({ path: statePath });
+		expect(invalidMode.loaded).toBe(false);
+		expect(invalidMode.error).toContain("mode must be one of");
+
+		fs.writeFileSync(statePath, "{not json", "utf8");
+		const invalidJson = loadGatewayState({ path: statePath });
+		expect(invalidJson.loaded).toBe(false);
+		expect(invalidJson.error).toContain("invalid JSON");
 	});
 });

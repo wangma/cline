@@ -23,7 +23,6 @@ import {
 	workspaceRoot,
 } from "./server/deps";
 import { handleDesktopCommand } from "./server/desktop-commands";
-import { getGatewayRuntime } from "./server/gateway";
 import {
 	listWorkspaceDirectory,
 	WorkspaceBrowseError,
@@ -33,6 +32,7 @@ import {
 	readWorkspaceTextFile,
 	writeWorkspaceTextFile,
 } from "./server/fs-text";
+import { getGatewayRuntime, reloadGatewayRuntime } from "./server/gateway";
 import {
 	createJsonResponse,
 	isWebviewRoute,
@@ -264,7 +264,9 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 								ok: false,
 								error: error instanceof Error ? error.message : String(error),
 								code:
-									error instanceof WorkspaceBrowseError ? error.code : "io_error",
+									error instanceof WorkspaceBrowseError
+										? error.code
+										: "io_error",
 							});
 						}
 					} else if (frame.type === "fs.write") {
@@ -290,7 +292,9 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 								ok: false,
 								error: error instanceof Error ? error.message : String(error),
 								code:
-									error instanceof WorkspaceBrowseError ? error.code : "io_error",
+									error instanceof WorkspaceBrowseError
+										? error.code
+										: "io_error",
 							});
 						}
 					} else if (frame.type === "backups.list") {
@@ -316,7 +320,10 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 						try {
 							const result = await cleanupSnapshots({
 								backupDir: resolveBackupDir(),
-								sessionId: typeof frame.sessionId === "string" ? frame.sessionId : undefined,
+								sessionId:
+									typeof frame.sessionId === "string"
+										? frame.sessionId
+										: undefined,
 								all: frame.all === true,
 							});
 							ctx.send(peer, {
@@ -376,6 +383,46 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 							requestId: frame.requestId,
 							status: getGatewayRuntime().status(),
 						});
+					} else if (frame.type === "gateway_set_mode") {
+						try {
+							const runtime = getGatewayRuntime();
+							runtime.setMode(frame.mode, {
+								experimentGroup: frame.experimentGroup,
+								updatedBy: peer.displayName || "webview",
+							});
+							ctx.send(peer, {
+								type: "gateway_mode_result",
+								requestId: frame.requestId,
+								ok: true,
+								status: runtime.status(),
+							});
+						} catch (error) {
+							ctx.send(peer, {
+								type: "gateway_mode_result",
+								requestId: frame.requestId,
+								ok: false,
+								error: error instanceof Error ? error.message : String(error),
+								code: (error as { code?: string })?.code ?? "gateway_error",
+							});
+						}
+					} else if (frame.type === "gateway_reload") {
+						try {
+							const runtime = reloadGatewayRuntime();
+							ctx.send(peer, {
+								type: "gateway_mode_result",
+								requestId: frame.requestId,
+								ok: true,
+								status: runtime.status(),
+							});
+						} catch (error) {
+							ctx.send(peer, {
+								type: "gateway_mode_result",
+								requestId: frame.requestId,
+								ok: false,
+								error: error instanceof Error ? error.message : String(error),
+								code: (error as { code?: string })?.code ?? "gateway_error",
+							});
+						}
 					} else if (frame.type === "abort") {
 						await abortPeerTurn(ctx, peer);
 					} else if (frame.type === "reset") {

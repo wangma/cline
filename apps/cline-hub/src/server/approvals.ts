@@ -5,8 +5,8 @@ import type {
 	WebviewInboundMessage,
 } from "../webview-protocol";
 import {
-	logApprovalActivity,
 	type ActivityLogSessionInfo,
+	logApprovalActivity,
 } from "./activity-log";
 import {
 	type ApprovalMode,
@@ -20,9 +20,10 @@ import {
 	type GatewayAuditRecord,
 	type GatewayContext,
 	type GatewayEvaluation,
+	type GatewayMode,
+	type GatewayRuntime,
 	getGatewayRuntime,
 	mergeClassifications,
-	type GatewayRuntime,
 } from "./gateway";
 import { analyzeShell } from "./gateway/shell";
 import type { HubContext } from "./state";
@@ -172,16 +173,32 @@ function recordResolvedGatewayApproval(
 	if (!gateway) return;
 	const runtime = getGatewayRuntime();
 	const resolution =
-		options.resolution ??
-		(result.approved ? "human_approved" : "human_denied");
+		options.resolution ?? (result.approved ? "human_approved" : "human_denied");
 	const resolvedBy = options.resolvedBy ?? "peer";
 	const finalDecision = result.approved
-		? gateway.verdict.constraints.length > 0
+		? !gateway.shadow && gateway.verdict.constraints.length > 0
 			? "allow_with_constraints"
 			: "allow"
 		: "deny";
+	const auditBase = {
+		sessionId: pending.sessionId,
+		platform: gateway.platform,
+		toolName: gateway.toolName,
+		workspaceRoot: gateway.workspaceRoot,
+		cwd: gateway.cwd,
+		approvalMode: gateway.approvalMode,
+		mode: gateway.mode,
+		experimentGroup: gateway.experimentGroup,
+		configVersion: gateway.configVersion,
+		legacyDecision: gateway.legacyDecision,
+		...(gateway.legacyReason ? { legacyReason: gateway.legacyReason } : {}),
+		...(gateway.shadow ? { shadow: true } : {}),
+		verdict: gateway.verdict,
+		commands: gateway.commands,
+		...(gateway.segments ? { segments: gateway.segments } : {}),
+	};
 	let ticketId: string | undefined;
-	if (result.approved && options.remember) {
+	if (result.approved && options.remember && !gateway.shadow) {
 		for (const command of gateway.commands) {
 			const ticket = runtime.createTicket({
 				sessionId: pending.sessionId,
@@ -194,20 +211,12 @@ function recordResolvedGatewayApproval(
 		if (ticketId) {
 			runtime.recordAudit(
 				buildGatewayAuditRecord({
-					sessionId: pending.sessionId,
-					platform: gateway.platform,
-					toolName: gateway.toolName,
-					workspaceRoot: gateway.workspaceRoot,
-					cwd: gateway.cwd,
-					approvalMode: gateway.approvalMode,
-					verdict: gateway.verdict,
-					commands: gateway.commands,
+					...auditBase,
 					finalDecision,
 					resolution: "human_approved",
 					resolvedBy,
 					waitMs: Math.max(0, Date.now() - pending.createdAt),
 					ticketId,
-					...(gateway.segments ? { segments: gateway.segments } : {}),
 				}),
 			);
 			return;
@@ -215,19 +224,11 @@ function recordResolvedGatewayApproval(
 	}
 	runtime.recordAudit(
 		buildGatewayAuditRecord({
-			sessionId: pending.sessionId,
-			platform: gateway.platform,
-			toolName: gateway.toolName,
-			workspaceRoot: gateway.workspaceRoot,
-			cwd: gateway.cwd,
-			approvalMode: gateway.approvalMode,
-			verdict: gateway.verdict,
-			commands: gateway.commands,
+			...auditBase,
 			finalDecision,
 			resolution,
 			resolvedBy,
 			waitMs: Math.max(0, Date.now() - pending.createdAt),
-			...(gateway.segments ? { segments: gateway.segments } : {}),
 		}),
 	);
 }
@@ -240,11 +241,12 @@ function recordResolvedApprovalActivity(
 	const activity = pending.activity;
 	if (!activity) return;
 	const resolution =
-		options.resolution ??
-		(result.approved ? "human_approved" : "human_denied");
+		options.resolution ?? (result.approved ? "human_approved" : "human_denied");
 	const resolvedBy = options.resolvedBy ?? "peer";
 	const finalDecision = result.approved
-		? activity.verdict && activity.verdict.constraints.length > 0
+		? !activity.shadow &&
+			activity.verdict &&
+			activity.verdict.constraints.length > 0
 			? "allow_with_constraints"
 			: "allow"
 		: "deny";
@@ -294,7 +296,7 @@ export function resolveToolApproval(
 			}`,
 		);
 	}
-	if (pending.gateway) {
+	if (pending.gateway && !pending.gateway.shadow) {
 		if (result.approved) {
 			scheduleAcceptanceIfDue(
 				ctx,
@@ -347,7 +349,8 @@ export function rejectOrphanedApprovals(ctx: HubContext): void {
 				approvalId,
 				{
 					approved: false,
-					reason: "Cline Hub webview disconnected before approval was resolved.",
+					reason:
+						"Cline Hub webview disconnected before approval was resolved.",
 				},
 				{ resolution: "offline", resolvedBy: "system" },
 			);
@@ -361,6 +364,15 @@ export async function requestToolApprovalFromWebview(
 ): Promise<ToolApprovalResult> {
 	const mode = await resolveSessionApprovalMode(ctx, request.sessionId);
 	const runtime = getGatewayRuntime();
+	const gatewayMode = runtime.mode;
+	const experimentGroup = runtime.experimentGroup;
+	const configVersion = runtime.configVersion;
+	const legacyDecision = shouldAutoApproveTool(
+		mode,
+		request.toolName,
+		request.input,
+	);
+	const legacyDecisionName = legacyDecision.autoApprove ? "allow" : "ask_human";
 	const tracked = ctx.sessions.get(request.sessionId);
 	const workspaceRoot =
 		tracked?.workspaceRoot ||
@@ -379,7 +391,12 @@ export async function requestToolApprovalFromWebview(
 		toolName: request.toolName,
 		toolCallId: request.toolCallId,
 		approvalMode: mode,
-		gatewayEnabled: runtime.enabled,
+		gatewayEnabled: gatewayMode !== "off",
+		gatewayMode,
+		experimentGroup,
+		configVersion,
+		legacyDecision: legacyDecisionName,
+		...(legacyDecision.reason ? { legacyReason: legacyDecision.reason } : {}),
 		commands: parsedCommandStrings,
 		...(parsedCommandStrings.length === 0 ? { input: request.input } : {}),
 	};
@@ -388,6 +405,12 @@ export async function requestToolApprovalFromWebview(
 				evaluation: GatewayEvaluation;
 				commands: string[];
 				approvalMode: ApprovalMode;
+				mode: GatewayMode;
+				experimentGroup: string;
+				configVersion: number;
+				legacyDecision: string;
+				legacyReason?: string;
+				shadow: boolean;
 				toolName: string;
 				platform: string;
 				workspaceRoot: string;
@@ -401,7 +424,7 @@ export async function requestToolApprovalFromWebview(
 		  }
 		| undefined;
 
-	if (runtime.enabled && request.toolName === "run_commands") {
+	if (gatewayMode !== "off" && request.toolName === "run_commands") {
 		const parsed = parsedCommands;
 		if (parsed) {
 			const platform = process.platform;
@@ -437,122 +460,152 @@ export async function requestToolApprovalFromWebview(
 				};
 			});
 			const { verdict } = evaluation;
-			const auditBase = {
-				sessionId: request.sessionId,
-				platform,
-				toolName: request.toolName,
-				workspaceRoot,
-				cwd,
-				approvalMode: mode,
-				verdict,
-				commands,
-				segments,
-			};
-			const resolvedBy =
-				verdict.origin === "judge" ? ("judge" as const) : ("gateway" as const);
-			if (verdict.decision === "deny") {
-				const resolution = evaluation.classification.forbidden
-					? ("blocked" as const)
-					: ("auto_deny" as const);
-				try {
-					runtime.recordAudit(
-						buildGatewayAuditRecord({
-							...auditBase,
-							finalDecision: "deny",
-							resolution,
-							resolvedBy,
-						}),
-					);
-				} catch {
-					// Audit writes are best-effort.
-				}
-				logApprovalActivity({
-					...activityBase,
-					verdict,
-					status: "decided",
-					approved: false,
-					finalDecision: "deny",
-					resolution,
-					resolvedBy,
-					reason: `Blocked by approval gateway (${verdict.level}): ${
-						verdict.reasons.join("; ") || "policy denied"
-					}`,
-				});
-				ctx.pushEvent(
-					"Command blocked by gateway",
-					`${commands.join(" ; ")} (${verdict.level}): ${verdict.reasons.join("; ")}`,
-					"warn",
-				);
-				broadcastHubState(ctx);
-				return {
-					approved: false,
-					reason: `Blocked by approval gateway (${verdict.level}): ${
-						verdict.reasons.join("; ") || "policy denied"
-					}`,
-				};
-			}
-			if (
-				(verdict.decision === "allow" ||
-					verdict.decision === "allow_with_constraints") &&
-				mode !== "manual"
-			) {
-				try {
-					runtime.recordAudit(
-						buildGatewayAuditRecord({
-							...auditBase,
-							finalDecision: verdict.decision,
-							resolution: "auto_allow",
-							resolvedBy,
-						}),
-					);
-				} catch {
-					// Audit writes are best-effort.
-				}
-				logApprovalActivity({
-					...activityBase,
-					verdict,
-					status: "decided",
-					approved: true,
-					finalDecision: verdict.decision,
-					resolution: "auto_allow",
-					resolvedBy,
-					reason: `Auto-approved by approval gateway (${verdict.level}).`,
-				});
-				ctx.pushEvent(
-					"Command auto-approved by gateway",
-					`${request.toolName} auto-approved (${verdict.level}${
-						verdict.constraints.length > 0
-							? `, ${verdict.constraints.length} constraint(s)`
-							: ""
-					})`,
-					"info",
-				);
-				broadcastHubState(ctx);
-				console.info(
-					`[gateway] auto-approved ${commands.join(" ; ")} for session ${request.sessionId} (${verdict.level})`,
-				);
-				scheduleAcceptanceIfDue(ctx, runtime, request.sessionId, workspaceRoot);
-				return {
-					approved: true,
-					reason: `Auto-approved by approval gateway (${verdict.level}).`,
-				};
-			}
-			gateway = {
+			// Re-check the live mode after an async (possibly judge) evaluation:
+			// an emergency switch to off/shadow must not apply active enforcement.
+			const activeEnforcement =
+				gatewayMode === "active" && runtime.mode === "active";
+			const shadow = !activeEnforcement;
+			const gatewayBase = {
 				evaluation,
 				commands,
 				approvalMode: mode,
+				mode: gatewayMode,
+				experimentGroup,
+				configVersion,
+				legacyDecision: legacyDecisionName,
+				...(legacyDecision.reason
+					? { legacyReason: legacyDecision.reason }
+					: {}),
+				shadow,
 				toolName: request.toolName,
 				platform,
 				workspaceRoot,
 				cwd,
 				segments,
 			};
+			if (activeEnforcement) {
+				const auditBase = {
+					sessionId: request.sessionId,
+					platform,
+					toolName: request.toolName,
+					workspaceRoot,
+					cwd,
+					approvalMode: mode,
+					mode: gatewayMode,
+					experimentGroup,
+					configVersion,
+					legacyDecision: legacyDecisionName,
+					...(legacyDecision.reason
+						? { legacyReason: legacyDecision.reason }
+						: {}),
+					verdict,
+					commands,
+					segments,
+				};
+				const resolvedBy =
+					verdict.origin === "judge"
+						? ("judge" as const)
+						: ("gateway" as const);
+				if (verdict.decision === "deny") {
+					const resolution = evaluation.classification.forbidden
+						? ("blocked" as const)
+						: ("auto_deny" as const);
+					try {
+						runtime.recordAudit(
+							buildGatewayAuditRecord({
+								...auditBase,
+								finalDecision: "deny",
+								resolution,
+								resolvedBy,
+							}),
+						);
+					} catch {
+						// Audit writes are best-effort.
+					}
+					logApprovalActivity({
+						...activityBase,
+						verdict,
+						status: "decided",
+						approved: false,
+						finalDecision: "deny",
+						resolution,
+						resolvedBy,
+						reason: `Blocked by approval gateway (${verdict.level}): ${
+							verdict.reasons.join("; ") || "policy denied"
+						}`,
+					});
+					ctx.pushEvent(
+						"Command blocked by gateway",
+						`${commands.join(" ; ")} (${verdict.level}): ${verdict.reasons.join("; ")}`,
+						"warn",
+					);
+					broadcastHubState(ctx);
+					return {
+						approved: false,
+						reason: `Blocked by approval gateway (${verdict.level}): ${
+							verdict.reasons.join("; ") || "policy denied"
+						}`,
+					};
+				}
+				if (
+					(verdict.decision === "allow" ||
+						verdict.decision === "allow_with_constraints") &&
+					mode !== "manual"
+				) {
+					try {
+						runtime.recordAudit(
+							buildGatewayAuditRecord({
+								...auditBase,
+								finalDecision: verdict.decision,
+								resolution: "auto_allow",
+								resolvedBy,
+							}),
+						);
+					} catch {
+						// Audit writes are best-effort.
+					}
+					logApprovalActivity({
+						...activityBase,
+						verdict,
+						status: "decided",
+						approved: true,
+						finalDecision: verdict.decision,
+						resolution: "auto_allow",
+						resolvedBy,
+						reason: `Auto-approved by approval gateway (${verdict.level}).`,
+					});
+					ctx.pushEvent(
+						"Command auto-approved by gateway",
+						`${request.toolName} auto-approved (${verdict.level}${
+							verdict.constraints.length > 0
+								? `, ${verdict.constraints.length} constraint(s)`
+								: ""
+						})`,
+						"info",
+					);
+					broadcastHubState(ctx);
+					console.info(
+						`[gateway] auto-approved ${commands.join(" ; ")} for session ${request.sessionId} (${verdict.level})`,
+					);
+					scheduleAcceptanceIfDue(
+						ctx,
+						runtime,
+						request.sessionId,
+						workspaceRoot,
+					);
+					return {
+						approved: true,
+						reason: `Auto-approved by approval gateway (${verdict.level}).`,
+					};
+				}
+			}
+			gateway = gatewayBase;
 		}
 	}
 
-	if (!gateway) {
-		const decision = shouldAutoApproveTool(mode, request.toolName, request.input);
-		if (decision.autoApprove) {
+	// Legacy policy still decides in off mode and as the control arm of shadow.
+	if (!gateway || gateway.shadow) {
+		if (legacyDecision.autoApprove) {
 			// Auto-approve on the PC-side Hub so the session keeps running even when
 			// the phone is offline. The phone only sees the resulting tool events.
 			ctx.pushEvent(
@@ -566,13 +619,45 @@ export async function requestToolApprovalFromWebview(
 			);
 			logApprovalActivity({
 				...activityBase,
+				...(gateway ? { verdict: gateway.evaluation.verdict } : {}),
+				...(gateway?.shadow ? { shadow: true } : {}),
 				status: "decided",
 				approved: true,
 				finalDecision: "allow",
 				resolution: "auto_allow",
 				resolvedBy: "hub",
-				reason: decision.reason,
+				reason: legacyDecision.reason,
 			});
+			if (gateway) {
+				try {
+					runtime.recordAudit(
+						buildGatewayAuditRecord({
+							sessionId: request.sessionId,
+							platform: gateway.platform,
+							toolName: gateway.toolName,
+							workspaceRoot: gateway.workspaceRoot,
+							cwd: gateway.cwd,
+							approvalMode: mode,
+							mode: gateway.mode,
+							experimentGroup: gateway.experimentGroup,
+							configVersion: gateway.configVersion,
+							legacyDecision: gateway.legacyDecision,
+							...(gateway.legacyReason
+								? { legacyReason: gateway.legacyReason }
+								: {}),
+							shadow: gateway.shadow,
+							verdict: gateway.evaluation.verdict,
+							commands: gateway.commands,
+							finalDecision: "allow",
+							resolution: "auto_allow",
+							resolvedBy: "hub",
+							...(gateway.segments ? { segments: gateway.segments } : {}),
+						}),
+					);
+				} catch {
+					// Audit writes are best-effort.
+				}
+			}
 			return {
 				approved: true,
 				reason: `Auto-approved by Cline Hub (${mode}).`,
@@ -590,11 +675,20 @@ export async function requestToolApprovalFromWebview(
 						workspaceRoot: gateway.workspaceRoot,
 						cwd: gateway.cwd,
 						approvalMode: gateway.approvalMode,
+						mode: gateway.mode,
+						experimentGroup: gateway.experimentGroup,
+						configVersion: gateway.configVersion,
+						legacyDecision: gateway.legacyDecision,
+						...(gateway.legacyReason
+							? { legacyReason: gateway.legacyReason }
+							: {}),
+						...(gateway.shadow ? { shadow: true } : {}),
 						verdict: gateway.evaluation.verdict,
 						commands: gateway.commands,
 						finalDecision: "deny",
 						resolution: "offline",
 						resolvedBy: "hub",
+						...(gateway.segments ? { segments: gateway.segments } : {}),
 					}),
 				);
 			} catch {
@@ -604,6 +698,7 @@ export async function requestToolApprovalFromWebview(
 		logApprovalActivity({
 			...activityBase,
 			...(gateway ? { verdict: gateway.evaluation.verdict } : {}),
+			...(gateway?.shadow ? { shadow: true } : {}),
 			status: "decided",
 			approved: false,
 			finalDecision: "deny",
@@ -620,6 +715,7 @@ export async function requestToolApprovalFromWebview(
 	const pendingActivity: PendingApprovalActivity = {
 		...activityBase,
 		...(gateway ? { verdict: gateway.evaluation.verdict } : {}),
+		...(gateway?.shadow ? { shadow: true } : {}),
 	};
 	logApprovalActivity({
 		...pendingActivity,
@@ -658,6 +754,14 @@ export async function requestToolApprovalFromWebview(
 							verdict: gateway.evaluation.verdict,
 							commands: gateway.commands,
 							approvalMode: gateway.approvalMode,
+							mode: gateway.mode,
+							experimentGroup: gateway.experimentGroup,
+							configVersion: gateway.configVersion,
+							legacyDecision: gateway.legacyDecision,
+							...(gateway.legacyReason
+								? { legacyReason: gateway.legacyReason }
+								: {}),
+							shadow: gateway.shadow,
 							toolName: gateway.toolName,
 							platform: gateway.platform,
 							workspaceRoot: gateway.workspaceRoot,
@@ -678,7 +782,8 @@ export async function requestToolApprovalFromWebview(
 			toolName: request.toolName,
 			input: request.input,
 			policy: request.policy as Record<string, unknown> | undefined,
-			...(gateway
+			// Shadow verdicts stay on the PC so the human control arm is unbiased.
+			...(gateway && !gateway.shadow
 				? { gateway: toWebviewGatewaySummary(gateway.evaluation.verdict) }
 				: {}),
 		});
