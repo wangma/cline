@@ -307,6 +307,19 @@ export function parseGatewayConfig(
 	};
 }
 
+function applyEnvEnabledOverride(
+	config: ResolvedGatewayConfig,
+	env: NodeJS.ProcessEnv,
+): ResolvedGatewayConfig {
+	const envEnabled = env.CLINE_HUB_GATEWAY_ENABLED?.trim().toLowerCase();
+	if (envEnabled === "1" || envEnabled === "true") {
+		config.enabled = true;
+	} else if (envEnabled === "0" || envEnabled === "false") {
+		config.enabled = false;
+	}
+	return config;
+}
+
 export function loadGatewayConfig(
 	options: { path?: string; env?: NodeJS.ProcessEnv } = {},
 ): ResolvedGatewayConfig {
@@ -319,12 +332,15 @@ export function loadGatewayConfig(
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException)?.code;
 		if (code === "ENOENT") {
-			return defaultGatewayConfig(configPath);
+			return applyEnvEnabledOverride(
+				defaultGatewayConfig(configPath),
+				env,
+			);
 		}
 		const config = defaultGatewayConfig(configPath);
 		config.source.error =
 			error instanceof Error ? error.message : String(error);
-		return config;
+		return applyEnvEnabledOverride(config, env);
 	}
 	let parsed: unknown;
 	try {
@@ -334,14 +350,8 @@ export function loadGatewayConfig(
 		config.source.error = `invalid JSON: ${
 			error instanceof Error ? error.message : String(error)
 		}`;
-		return config;
+		return applyEnvEnabledOverride(config, env);
 	}
 	const config = parseGatewayConfig(parsed, { path: configPath });
-	const envEnabled = env.CLINE_HUB_GATEWAY_ENABLED?.trim().toLowerCase();
-	if (envEnabled === "1" || envEnabled === "true") {
-		config.enabled = true;
-	} else if (envEnabled === "0" || envEnabled === "false") {
-		config.enabled = false;
-	}
-	return config;
+	return applyEnvEnabledOverride(config, env);
 }

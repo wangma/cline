@@ -102,6 +102,47 @@ describe("gateway config", () => {
 		expect(config.enabled).toBe(true);
 	});
 
+	it("applies the env enable flag when the config file is missing", () => {
+		const configPath = path.join(tempDir(), "gateway.json");
+		for (const value of ["1", "true", " TRUE "]) {
+			const config = loadGatewayConfig({
+				path: configPath,
+				env: { CLINE_HUB_GATEWAY_ENABLED: value },
+			});
+			expect(config.enabled).toBe(true);
+			expect(config.source.loaded).toBe(false);
+			expect(config.source.error).toBeUndefined();
+		}
+		const disabled = loadGatewayConfig({
+			path: configPath,
+			env: { CLINE_HUB_GATEWAY_ENABLED: "0" },
+		});
+		expect(disabled.enabled).toBe(false);
+	});
+
+	it("applies the env enable flag when the config file is invalid", () => {
+		const dir = tempDir();
+		const configPath = path.join(dir, "gateway.json");
+		fs.writeFileSync(configPath, "{not json", "utf8");
+		const config = loadGatewayConfig({
+			path: configPath,
+			env: { CLINE_HUB_GATEWAY_ENABLED: "1" },
+		});
+		expect(config.enabled).toBe(true);
+		expect(config.source.error).toContain("invalid JSON");
+	});
+
+	it("lets the env disable an enabled config file", () => {
+		const dir = tempDir();
+		const configPath = path.join(dir, "gateway.json");
+		fs.writeFileSync(configPath, JSON.stringify({ enabled: true }), "utf8");
+		const config = loadGatewayConfig({
+			path: configPath,
+			env: { CLINE_HUB_GATEWAY_ENABLED: "false" },
+		});
+		expect(config.enabled).toBe(false);
+	});
+
 	it("uses a 3 second default judge timeout", () => {
 		expect(defaultGatewayConfig().judge.timeoutMs).toBe(3_000);
 	});
