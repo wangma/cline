@@ -308,6 +308,8 @@ const SECRET_PATH_PATTERNS: RegExp[] = [
 	/(^|[/\\])\.git-credentials$/i,
 	/(^|[/\\])\.netrc$|(^|[/\\])_netrc$/i,
 	/(^|[/\\])\.pgpass$/i,
+	/(^|[/\\])\.(?:bash|zsh|sh|fish)_history$/i,
+	/(^|[/\\])\.history$/i,
 	/^\/etc\/(shadow|gshadow)$/i,
 	/(?:^|[/\\])secrets?\.(env|json|ya?ml|txt)$/i,
 	/(?:^|[/\\])credentials\.json$/i,
@@ -4170,6 +4172,27 @@ function classifyDirectoryChange(
 	return result;
 }
 
+function advanceWorkingDirectory(
+	segment: CommandSegment,
+	ctx: GatewayContext,
+): GatewayContext {
+	if (!segment.executable || hasPathSeparator(segment.executable)) {
+		return ctx;
+	}
+	const name = normalizeExecutable(segment.executable);
+	if (name !== "cd" && name !== "pushd") {
+		return ctx;
+	}
+	const target = firstNonOption(segment.args);
+	if (name === "cd" && !target) {
+		return { ...ctx, cwd: ctx.homeDir };
+	}
+	if (!target || target === "-") {
+		return ctx;
+	}
+	return { ...ctx, cwd: resolveUserPath(target, ctx) };
+}
+
 function classifyShellBuiltin(
 	name: string,
 	args: string[],
@@ -4441,10 +4464,14 @@ function classifyShellAnalysisAt(
 ): ShellClassification {
 	const classification = emptyClassification();
 	const segmentClassifications: CommandClassification[] = [];
+	const segmentContexts: GatewayContext[] = [];
+	let segmentCtx = ctx;
 	for (const segment of analysis.segments) {
-		const segmentResult = classifySegment(segment, ctx, depth);
+		segmentContexts.push(segmentCtx);
+		const segmentResult = classifySegment(segment, segmentCtx, depth);
 		segmentClassifications.push(segmentResult);
 		mergeInto(classification, segmentResult);
+		segmentCtx = advanceWorkingDirectory(segment, segmentCtx);
 	}
 	if (analysis.segments.length === 0) {
 		raise(
@@ -4503,8 +4530,8 @@ function classifyShellAnalysisAt(
 			"Security controls must be re-enabled manually by an operator.";
 		break;
 	}
-	const secretAccesses = analysis.segments.flatMap((segment) =>
-		findSecretAccesses(segment.args, ctx),
+	const secretAccesses = analysis.segments.flatMap((segment, index) =>
+		findSecretAccesses(segment.args, segmentContexts[index] ?? ctx),
 	);
 	for (const access of secretAccesses) {
 		raise(

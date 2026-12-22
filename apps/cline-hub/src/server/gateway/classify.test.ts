@@ -77,6 +77,18 @@ describe("classifyCommand", () => {
 		).toBe(true);
 	});
 
+	it("treats shell history reads as secret access requiring a human", () => {
+		for (const command of [
+			"tail -60 ~/.bash_history 2>/dev/null",
+			"grep -i -n 'opencv' ~/.bash_history 2>/dev/null | tail -30",
+		]) {
+			const result = classifyCommand({ kind: "shell", command }, ctx);
+			expect(result.classification.categories).toContain("secret-access");
+			expect(result.classification.gray).toBe(true);
+			expect(result.classification.requiresHuman).toBe(true);
+		}
+	});
+
 	it("classifies read-only git subcommands as low risk", () => {
 		for (const command of [
 			"git status",
@@ -156,6 +168,34 @@ describe("classifyCommand", () => {
 		);
 		expect(result.segmentClassifications).toHaveLength(2);
 		expect(result.classification.requiresHuman).toBe(true);
+	});
+
+	it("tracks cd before resolving relative paths in later segments", () => {
+		const chained = classifyCommand(
+			{
+				kind: "shell",
+				command:
+					"cd /workspace/project/src/opencv && git log --oneline -1; cd ../opencv_contrib && git log --oneline -1",
+			},
+			ctx,
+		);
+		expect(chained.classification.level).toBe("L1");
+		expect(chained.classification.gray).toBe(false);
+		expect(chained.classification.requiresHuman).toBe(false);
+		expect(chained.classification.categories).not.toContain(
+			"directory-change",
+		);
+
+		const escape = classifyCommand(
+			{
+				kind: "shell",
+				command: "cd /workspace/project/src/opencv && cd ../../..",
+			},
+			ctx,
+		);
+		expect(escape.classification.level).toBe("L2");
+		expect(escape.classification.gray).toBe(true);
+		expect(escape.classification.categories).toContain("directory-change");
 	});
 
 	it("supports argv commands", () => {
