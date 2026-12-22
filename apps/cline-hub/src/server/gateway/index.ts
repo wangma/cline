@@ -1,0 +1,575 @@
+import { randomUUID } from "node:crypto";
+import type { ApprovalMode, ParsedCommand } from "../approval-policy";
+import { runAcceptanceChecks } from "./acceptance";
+import { appendAuditRecord, resolveAuditPath } from "./audit";
+import { classifyCommand, mergeClassifications } from "./classify";
+import { loadGatewayConfig } from "./config";
+import { runJudge } from "./judge";
+import { probeEnvironment } from "./probe";
+import { GatewayTicketStore, resolveTicketStorePath } from "./tickets";
+import type {
+	AcceptanceResult,
+	CommandClassification,
+	EnvironmentProbeResult,
+	GatewayAction,
+	GatewayAuditRecord,
+	GatewayConstraint,
+	GatewayContext,
+	GatewayStatusPayload,
+	GatewayTicket,
+	GatewayVerdict,
+	JudgeOutcome,
+	ResolvedGatewayConfig,
+	RiskLevel,
+} from "./types";
+
+export * from "./acceptance";
+export * from "./audit";
+export * from "./classify";
+export * from "./config";
+export * from "./judge";
+export * from "./probe";
+export * from "./redaction";
+export * from "./tickets";
+export * from "./types";
+
+export interface GatewayRuntimeOptions {
+	env?: NodeJS.ProcessEnv;
+	config?: ResolvedGatewayConfig;
+	now?: () => Date;
+	fetchImpl?: typeof fetch;
+	probe?: typeof probeEnvironment;
+	judge?: typeof runJudge;
+	/** Set to false to disable audit writes (used by tests). */
+	audit?: boolean;
+	auditPath?: string;
+	ticketStorePath?: string | null;
+}
+
+export interface GatewayEvaluateInput {
+	sessionId: string;
+	approvalMode: ApprovalMode;
+	commands: ParsedCommand[];
+	context: GatewayContext;
+	toolName?: string;
+	config?: ResolvedGatewayConfig;
+}
+
+export interface GatewayEvaluation {
+	verdict: GatewayVerdict;
+	classification: CommandClassification;
+	segmentClassifications: CommandClassification[];
+	config: ResolvedGatewayConfig;
+	environment?: EnvironmentProbeResult;
+}
+
+export interface GatewayTicketRequest {
+	sessionId: string;
+	command: string;
+	level: RiskLevel;
+	reason: string;
+}
+
+export interface GatewayAuditInput {
+	id?: string;
+	sessionId: string;
+	platform: string;
+	toolName: string;
+	workspaceRoot: string;
+	cwd: string;
+	approvalMode: ApprovalMode;
+	verdict: GatewayVerdict;
+	commands: string[];
+	finalDecision: GatewayAction;
+	resolution: GatewayAuditRecord["resolution"];
+	resolvedBy: GatewayAuditRecord["resolvedBy"];
+	waitMs?: number;
+	ticketId?: string;
+	segments?: GatewayAuditRecord["segments"];
+	now?: Date;
+}
+
+export function normalizeTicketCommand(command: string): string {
+	return command.trim().replace(/\s+/g, " ");
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function commandText(command: ParsedCommand): string {
+	return command.kind === "shell"
+		? command.command
+		: [command.command, ...command.args].join(" ");
+}
+
+function firstPatternHit(
+	patterns: RegExp[],
+	commands: string[],
+): { index: number; pattern: RegExp } | undefined {
+	for (let index = 0; index < patterns.length; index += 1) {
+		const pattern = patterns[index];
+		if (commands.some((command) => pattern.test(command))) {
+			return { index, pattern };
+		}
+	}
+	return undefined;
+}
+
+function riskRank(level: RiskLevel): number {
+	return ["L0", "L1", "L2", "L3", "L4"].indexOf(level);
+}
+
+export function buildGatewayAuditRecord(
+	input: GatewayAuditInput,
+): GatewayAuditRecord {
+	const { verdict } = input;
+	return {
+		id: input.id ?? randomUUID(),
+		timestamp: (input.now ?? new Date()).toISOString(),
+		sessionId: input.sessionId,
+		platform: input.platform,
+		toolName: input.toolName,
+		workspaceRoot: input.workspaceRoot,
+		cwd: input.cwd,
+		approvalMode: input.approvalMode,
+		level: verdict.level,
+		decision: verdict.decision,
+		finalDecision: input.finalDecision,
+		resolution: input.resolution,
+		resolvedBy: input.resolvedBy,
+		...(input.waitMs !== undefined ? { waitMs: input.waitMs } : {}),
+		reasons: verdict.reasons,
+		constraints: verdict.constraints,
+		rollback: verdict.rollback,
+		categories: verdict.categories,
+		...(verdict.ruleId ? { ruleId: verdict.ruleId } : {}),
+		origin: verdict.origin,
+		...(verdict.gray ? { gray: true } : {}),
+		...(verdict.judge ? { judge: verdict.judge } : {}),
+		...(input.ticketId ?? verdict.ticketId
+			? { ticketId: input.ticketId ?? verdict.ticketId }
+			: {}),
+		commands: input.commands,
+		...(input.segments ? { segments: input.segments } : {}),
+	};
+}
+
+/**
+ * Stateful gateway runtime: owns the resolved config, ticket store, session
+ * counters, environment probe cache, and the last acceptance run.
+ */
+export class GatewayRuntime {
+	readonly env: NodeJS.ProcessEnv;
+	private resolvedConfig: ResolvedGatewayConfig;
+	private readonly now: () => Date;
+	private readonly fetchImpl?: typeof fetch;
+	private readonly probe: typeof probeEnvironment;
+	private readonly judgeRunner: typeof runJudge;
+	private readonly auditEnabled: boolean;
+	readonly auditPath: string;
+	readonly tickets: GatewayTicketStore;
+	private readonly commandsInSession: Record<string, number> = {};
+	private lastEnvironment: EnvironmentProbeResult | undefined;
+	private lastAcceptance: AcceptanceResult | undefined;
+
+	constructor(options: GatewayRuntimeOptions = {}) {
+		this.env = options.env ?? process.env;
+		this.resolvedConfig =
+			options.config ?? loadGatewayConfig({ env: this.env });
+		this.now = options.now ?? (() => new Date());
+		this.fetchImpl = options.fetchImpl;
+		this.probe = options.probe ?? probeEnvironment;
+		this.judgeRunner = options.judge ?? runJudge;
+		this.auditEnabled = options.audit ?? true;
+		this.auditPath = options.auditPath ?? resolveAuditPath(this.env);
+		this.tickets = new GatewayTicketStore({
+			path:
+				options.ticketStorePath !== undefined
+					? options.ticketStorePath
+					: resolveTicketStorePath(this.env),
+			now: () => this.now().getTime(),
+		});
+	}
+
+	get config(): ResolvedGatewayConfig {
+		return this.resolvedConfig;
+	}
+
+	get enabled(): boolean {
+		return this.resolvedConfig.enabled;
+	}
+
+	recordAudit(
+		record: GatewayAuditRecord,
+	): { ok: boolean; path: string; error?: string } {
+		if (!this.auditEnabled) return { ok: true, path: this.auditPath };
+		return appendAuditRecord(record, { path: this.auditPath });
+	}
+
+	private probeEnvironmentNow(
+		workspaceRoot: string,
+		config: ResolvedGatewayConfig,
+	): EnvironmentProbeResult {
+		let result: EnvironmentProbeResult;
+		try {
+			result = this.probe({
+				targetPath: workspaceRoot,
+				minDiskFreePercent: config.limits.diskMinFreePercent,
+				minMemoryFreePercent: config.limits.memoryMinFreePercent,
+				now: this.now,
+			});
+		} catch (error) {
+			result = {
+				timestamp: this.now().toISOString(),
+				ok: false,
+				targetPath: workspaceRoot,
+				reasons: [
+					`environment probe failed: ${
+						error instanceof Error ? error.message : String(error)
+					}`,
+				],
+			};
+		}
+		this.lastEnvironment = result;
+		return result;
+	}
+
+	/** Creates a bounded reuse ticket after a human approved an L2 command. */
+	createTicket(input: GatewayTicketRequest): GatewayTicket | undefined {
+		const config = this.resolvedConfig;
+		if (!config.enabled) return undefined;
+		if (input.level === "L3" || input.level === "L4") return undefined;
+		const normalizedCommand = normalizeTicketCommand(input.command);
+		if (!normalizedCommand) return undefined;
+		return this.tickets.create({
+			sessionId: input.sessionId,
+			pattern: `^${escapeRegExp(normalizedCommand)}$`,
+			normalizedCommand,
+			level: input.level,
+			reason: input.reason,
+			ttlMs: Math.max(1, config.limits.ticketTtlMinutes) * 60_000,
+			maxUses: Math.max(1, config.limits.ticketMaxUses),
+		});
+	}
+
+	private async invokeJudge(
+		config: ResolvedGatewayConfig,
+		input: GatewayEvaluateInput,
+		commands: string[],
+		classification: CommandClassification,
+	): Promise<JudgeOutcome> {
+		return this.judgeRunner(
+			config.judge,
+			{
+				commands,
+				level: classification.level,
+				reasons: classification.reasons,
+				categories: classification.categories,
+				workspaceRoot: input.context.workspaceRoot,
+				cwd: input.context.cwd,
+				...(input.toolName ? { toolName: input.toolName } : {}),
+				approvalMode: input.approvalMode,
+			},
+			{
+				env: this.env,
+				...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+			},
+		);
+	}
+
+	async evaluate(input: GatewayEvaluateInput): Promise<GatewayEvaluation> {
+		const config = input.config ?? this.resolvedConfig;
+		const context: GatewayContext = {
+			...input.context,
+			allowedHosts: input.context.allowedHosts ?? config.allowedHosts,
+		};
+		const commandStrings = input.commands.map(commandText);
+		const classifications = input.commands.map((command) =>
+			classifyCommand(command, context),
+		);
+		const classification = mergeClassifications(
+			classifications.map((entry) => entry.classification),
+		);
+		const segmentClassifications = classifications.flatMap(
+			(entry) => entry.segmentClassifications,
+		);
+		const reasons = [...classification.reasons];
+		const constraints: GatewayConstraint[] = [...classification.constraints];
+		if (!config.enabled) {
+			return {
+				verdict: {
+					decision: "ask_human",
+					level: classification.level,
+					reasons: [
+						...reasons,
+						"gateway disabled; deferring to existing approval flow",
+					],
+					constraints,
+					rollback: classification.rollback,
+					categories: classification.categories,
+					origin: "default",
+				},
+				classification,
+				segmentClassifications,
+				config,
+			};
+		}
+		const sessionCount = (this.commandsInSession[input.sessionId] ?? 0) + 1;
+		this.commandsInSession[input.sessionId] = sessionCount;
+
+		let effectiveLevel: RiskLevel = classification.level;
+		let decision: GatewayAction;
+		let origin: GatewayVerdict["origin"] = "mode";
+		let ruleId: string | undefined;
+		let ticketId: string | undefined;
+		let gray: GatewayVerdict["gray"];
+		let judge: JudgeOutcome | undefined;
+		let environment: EnvironmentProbeResult | undefined;
+		const grayReason = reasons[0] ?? "classifier marked this command as gray";
+
+		const denyHit = firstPatternHit(config.denyPatterns, commandStrings);
+		const askHumanHit = firstPatternHit(
+			config.askHumanPatterns,
+			commandStrings,
+		);
+		const allowRule = config.allowRules.find((rule) =>
+			commandStrings.some((command) => rule.pattern.test(command)),
+		);
+
+		if (classification.forbidden || classification.level === "L4") {
+			decision = "deny";
+			origin = "rule";
+			ruleId = "risk-l4";
+		} else if (denyHit) {
+			decision = "deny";
+			origin = "rule";
+			ruleId = `deny-${denyHit.index + 1}`;
+			reasons.push(`operator deny pattern matched: ${denyHit.pattern.source}`);
+		} else if (classification.requiresHuman || classification.level === "L3") {
+			decision = "ask_human";
+			origin = "rule";
+			if (!reasons.some((reason) => /human approval required/i.test(reason))) {
+				reasons.push("human approval required");
+			}
+		} else if (askHumanHit) {
+			decision = "ask_human";
+			origin = "rule";
+			ruleId = `ask-${askHumanHit.index + 1}`;
+			reasons.push(
+				`operator askHuman pattern matched: ${askHumanHit.pattern.source}`,
+			);
+		} else if (allowRule) {
+			effectiveLevel = allowRule.level;
+			origin = "rule";
+			ruleId = allowRule.id;
+			reasons.push(`operator allow rule ${allowRule.id}: ${allowRule.reason}`);
+			if (riskRank(effectiveLevel) >= riskRank("L3")) {
+				decision = effectiveLevel === "L4" ? "deny" : "ask_human";
+			} else {
+				decision =
+					constraints.length > 0 ? "allow_with_constraints" : "allow";
+			}
+		} else if (riskRank(effectiveLevel) <= riskRank("L1")) {
+			decision = constraints.length > 0 ? "allow_with_constraints" : "allow";
+			origin = "mode";
+		} else if (effectiveLevel === "L2") {
+			if (!classification.gray) {
+				decision = constraints.length > 0 ? "allow_with_constraints" : "allow";
+				origin = "mode";
+			} else {
+				gray = { reason: grayReason, classifications: segmentClassifications };
+				const normalizedCommand = commandStrings
+					.map(normalizeTicketCommand)
+					.join(" ");
+				const ticket = this.tickets.consume({
+					sessionId: input.sessionId,
+					normalizedCommand,
+				});
+				if (ticket) {
+					decision = "allow";
+					origin = "ticket";
+					ticketId = ticket.id;
+					reasons.push(`reused approval ticket ${ticket.id}`);
+				} else if (config.judge.stage === "off") {
+					decision = "ask_human";
+					origin = "mode";
+					reasons.push("gray-zone command requires human approval");
+				} else {
+					judge = await this.invokeJudge(
+						config,
+						input,
+						commandStrings,
+						classification,
+					);
+					const judged = resolveJudgeOutcome(config, judge);
+					decision = judged.decision;
+					origin = judged.origin;
+					if (judged.reason) reasons.push(judged.reason);
+					if (
+						judge.riskLevel &&
+						riskRank(judge.riskLevel) > riskRank(effectiveLevel)
+					) {
+						effectiveLevel = judge.riskLevel;
+					}
+					if (riskRank(effectiveLevel) >= riskRank("L3")) {
+						decision = "ask_human";
+						origin = "mode";
+						reasons.push(
+							`judge raised risk to ${effectiveLevel}; human approval required`,
+						);
+					}
+				}
+			}
+		} else {
+			decision = "deny";
+			origin = "rule";
+		}
+		const autoAllowed =
+			decision === "allow" || decision === "allow_with_constraints";
+		if (autoAllowed) {
+			environment = this.probeEnvironmentNow(
+				context.workspaceRoot || context.cwd,
+				config,
+			);
+			if (!environment.ok) {
+				decision = "ask_human";
+				origin = "mode";
+				reasons.push(
+					`environment guard blocked auto-approval: ${environment.reasons.join("; ")}`,
+				);
+			} else if (sessionCount > config.limits.maxCommandsPerSession) {
+				decision = "ask_human";
+				origin = "mode";
+				reasons.push(
+					`session command limit exceeded (${sessionCount}/${config.limits.maxCommandsPerSession})`,
+				);
+			}
+		}
+
+		return {
+			verdict: {
+				decision,
+				level: effectiveLevel,
+				reasons,
+				constraints,
+				rollback: classification.rollback,
+				categories: classification.categories,
+				...(ruleId ? { ruleId } : {}),
+				origin,
+				...(ticketId ? { ticketId } : {}),
+				...(gray ? { gray } : {}),
+				...(judge ? { judge } : {}),
+			},
+			classification,
+			segmentClassifications,
+			config,
+			...(environment ? { environment } : {}),
+		};
+	}
+
+	runAcceptance(workspaceRoot: string): Promise<AcceptanceResult> {
+		return runAcceptanceChecks(this.resolvedConfig.acceptanceChecks, {
+			workspaceRoot,
+			now: this.now,
+		}).then((result) => {
+			this.lastAcceptance = result;
+			return result;
+		});
+	}
+
+	status(): GatewayStatusPayload {
+		const config = this.resolvedConfig;
+		return {
+			enabled: config.enabled,
+			...(config.source.path ? { configPath: config.source.path } : {}),
+			configLoaded: config.source.loaded,
+			...(config.source.error ? { configError: config.source.error } : {}),
+			configWarnings: [...config.source.warnings],
+			judgeStage: config.judge.stage,
+			auditPath: this.auditPath,
+			tickets: this.tickets.counts(),
+			commandsInSession: { ...this.commandsInSession },
+			...(this.lastEnvironment
+				? { environment: this.lastEnvironment }
+				: {}),
+			...(this.lastAcceptance
+				? { lastAcceptance: this.lastAcceptance }
+				: {}),
+		};
+	}
+}
+
+function resolveJudgeOutcome(
+	config: ResolvedGatewayConfig,
+	judge: JudgeOutcome,
+): { decision: GatewayAction; origin: GatewayVerdict["origin"]; reason?: string } {
+	if (judge.error) {
+		return {
+			decision: "ask_human",
+			origin: "mode",
+			reason: `judge failed: ${judge.error}`,
+		};
+	}
+	if (config.judge.stage === "shadow") {
+		const suggestion = judge.decision
+			? ` (shadow suggestion: ${judge.decision}${
+					judge.confidence !== undefined
+						? ` @ ${Math.round(judge.confidence * 100)}%`
+						: ""
+				})`
+			: "";
+		return {
+			decision: "ask_human",
+			origin: "mode",
+			reason: `judge shadow mode${suggestion}; human approval required`,
+		};
+	}
+	const confident =
+		judge.confidence !== undefined &&
+		judge.confidence >= config.judge.confidenceThreshold;
+	if (confident && judge.decision === "allow") {
+		return {
+			decision: "allow",
+			origin: "judge",
+			reason: judge.reason
+				? `judge allowed gray-zone command: ${judge.reason}`
+				: "judge allowed gray-zone command",
+		};
+	}
+	if (confident && judge.decision === "deny") {
+		return {
+			decision: "deny",
+			origin: "judge",
+			reason: judge.reason
+				? `judge denied gray-zone command: ${judge.reason}`
+				: "judge denied gray-zone command",
+		};
+	}
+	return {
+		decision: "ask_human",
+		origin: "mode",
+		reason: "judge was not confident; human approval required",
+	};
+}
+
+let defaultRuntime: GatewayRuntime | undefined;
+
+/** Lazily-created process-wide runtime used by the hub approval wiring. */
+export function getGatewayRuntime(): GatewayRuntime {
+	if (!defaultRuntime) defaultRuntime = new GatewayRuntime();
+	return defaultRuntime;
+}
+
+export function setGatewayRuntime(runtime: GatewayRuntime | undefined): void {
+	defaultRuntime = runtime;
+}
+
+export function reloadGatewayRuntime(
+	options: GatewayRuntimeOptions = {},
+): GatewayRuntime {
+	defaultRuntime = new GatewayRuntime(options);
+	return defaultRuntime;
+}
+
+

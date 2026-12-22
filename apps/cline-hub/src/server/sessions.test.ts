@@ -214,6 +214,7 @@ describe("setSessionMode (in-chat plan/act switch)", () => {
 				resolved = result;
 			},
 			timeout,
+			createdAt: Date.now(),
 		});
 		await setSessionMode(ctx, peer, "s-mode", "act", async () => undefined);
 		clearTimeout(timeout);

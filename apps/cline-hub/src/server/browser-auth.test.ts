@@ -161,7 +161,7 @@ describe("requiresBrowserRequestAuth", () => {
 	it("requires browser auth for GET /api/fs/list", () => {
 		const url = new URL("http://127.0.0.1:8787/api/fs/list?path=/tmp");
 		expect(
-			requiresBrowserRequestAuth(new Request(url), url, isPublicBrowserRoute),
+			requiresBrowserRequestAuth(new Request(url.toString()), url, isPublicBrowserRoute),
 		).toBe(true);
 	});
 

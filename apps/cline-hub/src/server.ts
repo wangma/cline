@@ -22,6 +22,7 @@ import {
 	workspaceRoot,
 } from "./server/deps";
 import { handleDesktopCommand } from "./server/desktop-commands";
+import { getGatewayRuntime } from "./server/gateway";
 import {
 	listWorkspaceDirectory,
 	WorkspaceBrowseError,
@@ -367,6 +368,12 @@ export async function startClineHubDashboardServer(): Promise<ClineHubDashboardS
 						);
 					} else if (frame.type === "approval_response") {
 						handleToolApprovalResponse(ctx, frame);
+					} else if (frame.type === "gateway_status") {
+						ctx.send(peer, {
+							type: "gateway_status",
+							requestId: frame.requestId,
+							status: getGatewayRuntime().status(),
+						});
 					} else if (frame.type === "abort") {
 						await abortPeerTurn(ctx, peer);
 					} else if (frame.type === "reset") {

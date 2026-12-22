@@ -96,6 +96,67 @@ export type WebviewChatAttachments = {
 	userImages?: string[];
 };
 
+export type WebviewGatewaySummary = {
+	level: "L0" | "L1" | "L2" | "L3" | "L4";
+	decision:
+		| "allow"
+		| "allow_with_constraints"
+		| "deny"
+		| "ask_ai"
+		| "ask_human";
+	origin: "mode" | "rule" | "ticket" | "judge" | "default";
+	reasons: string[];
+	constraints: Array<{ kind: string; detail: string }>;
+	rollback?: string;
+	categories?: string[];
+	ruleId?: string;
+	gray?: { reason: string };
+	judge?: {
+		stage: "off" | "shadow" | "assist" | "auto";
+		decision?: "allow" | "ask_human" | "deny";
+		confidence?: number;
+		reason?: string;
+		error?: string;
+	};
+};
+
+export type WebviewGatewayStatus = {
+	enabled: boolean;
+	configPath?: string;
+	configLoaded: boolean;
+	configError?: string;
+	configWarnings: string[];
+	judgeStage: "off" | "shadow" | "assist" | "auto";
+	auditPath: string;
+	tickets: { active: number; total: number };
+	commandsInSession: Record<string, number>;
+	environment?: {
+		timestamp: string;
+		ok: boolean;
+		targetPath: string;
+		diskFreePercent?: number;
+		memoryFreePercent?: number;
+		reasons: string[];
+		error?: string;
+	};
+	lastAcceptance?: {
+		ok: boolean;
+		ranAt: string;
+		reason?: string;
+		checks: Array<{
+			id: string;
+			label: string;
+			command: string;
+			ok: boolean;
+			exitCode?: number;
+			durationMs: number;
+			output?: string;
+			error?: string;
+			skipped?: boolean;
+		}>;
+	};
+};
+
 export type WebviewToolApprovalRequest = {
 	approvalId: string;
 	sessionId: string;
@@ -106,6 +167,8 @@ export type WebviewToolApprovalRequest = {
 	toolName: string;
 	input: unknown;
 	policy?: Record<string, unknown>;
+	/** Risk-ladder verdict when the approval gateway is enabled. */
+	gateway?: WebviewGatewaySummary;
 };
 
 export type WebviewDefaults = {
@@ -320,7 +383,10 @@ export type WebviewInboundMessage =
 			approvalId: string;
 			approved: boolean;
 			reason?: string;
+			/** Approve this exact command for the rest of the session (L2 only). */
+			remember?: boolean;
 	  }
+	| { type: "gateway_status"; requestId: string }
 	| { type: "loadModels"; providerId: string }
 	| { type: "loadProviderCatalog" }
 	| {
@@ -398,6 +464,11 @@ export type WebviewOutboundMessage =
 			approvalId: string;
 			approved: boolean;
 			reason?: string;
+	  }
+	| {
+			type: "gateway_status";
+			requestId?: string;
+			status: WebviewGatewayStatus;
 	  }
 	| {
 			type: "turn_done";

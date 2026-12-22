@@ -1,12 +1,115 @@
+import { homedir } from "node:os";
 import type { ToolApprovalRequest, ToolApprovalResult } from "@cline/shared";
-import type { WebviewInboundMessage } from "../webview-protocol";
+import type {
+	WebviewGatewaySummary,
+	WebviewInboundMessage,
+} from "../webview-protocol";
 import {
 	type ApprovalMode,
+	extractRunCommands,
+	type ParsedCommand,
 	parseApprovalMode,
 	shouldAutoApproveTool,
 } from "./approval-policy";
+import {
+	buildGatewayAuditRecord,
+	type GatewayAuditRecord,
+	type GatewayContext,
+	type GatewayEvaluation,
+	getGatewayRuntime,
+	mergeClassifications,
+	type GatewayRuntime,
+} from "./gateway";
+import { analyzeShell } from "./gateway/shell";
 import type { HubContext } from "./state";
 import { broadcastHubState } from "./state-payloads";
+import type { PendingToolApproval } from "./types";
+
+function commandText(command: ParsedCommand): string {
+	return command.kind === "shell"
+		? command.command
+		: [command.command, ...command.args].join(" ");
+}
+
+function executableOf(command: string): string {
+	return command.trim().split(/\s+/)[0] ?? "";
+}
+
+function toWebviewGatewaySummary(
+	verdict: GatewayEvaluation["verdict"],
+): WebviewGatewaySummary {
+	return {
+		level: verdict.level,
+		decision: verdict.decision,
+		origin: verdict.origin,
+		reasons: [...verdict.reasons],
+		constraints: verdict.constraints.map((constraint) => ({
+			kind: constraint.kind,
+			detail: constraint.detail,
+		})),
+		...(verdict.rollback ? { rollback: verdict.rollback } : {}),
+		categories: [...verdict.categories],
+		...(verdict.ruleId ? { ruleId: verdict.ruleId } : {}),
+		...(verdict.gray ? { gray: { reason: verdict.gray.reason } } : {}),
+		...(verdict.judge
+			? {
+					judge: {
+						stage: verdict.judge.stage,
+						...(verdict.judge.decision
+							? { decision: verdict.judge.decision }
+							: {}),
+						...(verdict.judge.confidence !== undefined
+							? { confidence: verdict.judge.confidence }
+							: {}),
+						...(verdict.judge.reason ? { reason: verdict.judge.reason } : {}),
+						...(verdict.judge.error ? { error: verdict.judge.error } : {}),
+					},
+				}
+			: {}),
+	};
+}
+
+function buildGatewayContext(
+	sessionId: string,
+	workspaceRoot: string,
+	cwd: string,
+): GatewayContext {
+	return {
+		platform: process.platform,
+		sessionId,
+		workspaceRoot,
+		cwd,
+		homeDir: homedir(),
+	};
+}
+
+function scheduleAcceptanceIfDue(
+	ctx: HubContext,
+	runtime: GatewayRuntime,
+	sessionId: string,
+	workspaceRoot: string,
+): void {
+	if (runtime.config.acceptanceChecks.length === 0) return;
+	const every = runtime.config.limits.acceptanceEveryCommands;
+	if (!every || every <= 0) return;
+	const count = runtime.status().commandsInSession[sessionId] ?? 0;
+	if (count === 0 || count % every !== 0) return;
+	void runtime
+		.runAcceptance(workspaceRoot)
+		.then((result) => {
+			ctx.pushEvent(
+				result.ok ? "Acceptance checks passed" : "Acceptance checks failed",
+				result.ok
+					? `${result.checks.length} acceptance check(s) passed`
+					: (result.reason ?? "one or more acceptance checks failed"),
+				result.ok ? "info" : "warn",
+			);
+			broadcastHubState(ctx);
+		})
+		.catch(() => {
+			// Acceptance runs are best-effort and never block approvals.
+		});
+}
 
 async function resolveSessionApprovalMode(
 	ctx: HubContext,
@@ -35,10 +138,86 @@ function createApprovalId(): string {
 	return `approval-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+export interface ResolveToolApprovalOptions {
+	resolution?: GatewayAuditRecord["resolution"];
+	resolvedBy?: GatewayAuditRecord["resolvedBy"];
+	remember?: boolean;
+}
+
+function recordResolvedGatewayApproval(
+	pending: PendingToolApproval,
+	result: ToolApprovalResult,
+	options: ResolveToolApprovalOptions,
+): void {
+	const gateway = pending.gateway;
+	if (!gateway) return;
+	const runtime = getGatewayRuntime();
+	const resolution =
+		options.resolution ??
+		(result.approved ? "human_approved" : "human_denied");
+	const resolvedBy = options.resolvedBy ?? "peer";
+	const finalDecision = result.approved
+		? gateway.verdict.constraints.length > 0
+			? "allow_with_constraints"
+			: "allow"
+		: "deny";
+	let ticketId: string | undefined;
+	if (result.approved && options.remember) {
+		for (const command of gateway.commands) {
+			const ticket = runtime.createTicket({
+				sessionId: pending.sessionId,
+				command,
+				level: gateway.verdict.level,
+				reason: "approved in Cline Hub with remember",
+			});
+			if (ticket && !ticketId) ticketId = ticket.id;
+		}
+		if (ticketId) {
+			runtime.recordAudit(
+				buildGatewayAuditRecord({
+					sessionId: pending.sessionId,
+					platform: gateway.platform,
+					toolName: gateway.toolName,
+					workspaceRoot: gateway.workspaceRoot,
+					cwd: gateway.cwd,
+					approvalMode: gateway.approvalMode,
+					verdict: gateway.verdict,
+					commands: gateway.commands,
+					finalDecision,
+					resolution: "human_approved",
+					resolvedBy,
+					waitMs: Math.max(0, Date.now() - pending.createdAt),
+					ticketId,
+					...(gateway.segments ? { segments: gateway.segments } : {}),
+				}),
+			);
+			return;
+		}
+	}
+	runtime.recordAudit(
+		buildGatewayAuditRecord({
+			sessionId: pending.sessionId,
+			platform: gateway.platform,
+			toolName: gateway.toolName,
+			workspaceRoot: gateway.workspaceRoot,
+			cwd: gateway.cwd,
+			approvalMode: gateway.approvalMode,
+			verdict: gateway.verdict,
+			commands: gateway.commands,
+			finalDecision,
+			resolution,
+			resolvedBy,
+			waitMs: Math.max(0, Date.now() - pending.createdAt),
+			...(gateway.segments ? { segments: gateway.segments } : {}),
+		}),
+	);
+}
+
 export function resolveToolApproval(
 	ctx: HubContext,
 	approvalId: string,
 	result: ToolApprovalResult,
+	options: ResolveToolApprovalOptions = {},
 ): boolean {
 	const pending = ctx.pendingToolApprovals.get(approvalId);
 	if (!pending) return false;
@@ -50,6 +229,25 @@ export function resolveToolApproval(
 		approved: result.approved,
 		reason: result.reason,
 	});
+	try {
+		recordResolvedGatewayApproval(pending, result, options);
+	} catch (error) {
+		console.warn(
+			`[gateway] failed to record approval audit: ${
+				error instanceof Error ? error.message : String(error)
+			}`,
+		);
+	}
+	if (pending.gateway) {
+		if (result.approved) {
+			scheduleAcceptanceIfDue(
+				ctx,
+				getGatewayRuntime(),
+				pending.sessionId,
+				pending.gateway.workspaceRoot,
+			);
+		}
+	}
 	pending.resolve(result);
 	return true;
 }
@@ -61,7 +259,12 @@ export function rejectPendingApprovalsForSession(
 ): void {
 	for (const [approvalId, pending] of [...ctx.pendingToolApprovals.entries()]) {
 		if (pending.sessionId === sessionId) {
-			resolveToolApproval(ctx, approvalId, { approved: false, reason });
+			resolveToolApproval(
+				ctx,
+				approvalId,
+				{ approved: false, reason },
+				{ resolution: "cancelled", resolvedBy: "hub" },
+			);
 		}
 	}
 }
@@ -71,17 +274,27 @@ export function rejectAllPendingApprovals(
 	reason: string,
 ): void {
 	for (const approvalId of [...ctx.pendingToolApprovals.keys()]) {
-		resolveToolApproval(ctx, approvalId, { approved: false, reason });
+		resolveToolApproval(
+			ctx,
+			approvalId,
+			{ approved: false, reason },
+			{ resolution: "cancelled", resolvedBy: "hub" },
+		);
 	}
 }
 
 export function rejectOrphanedApprovals(ctx: HubContext): void {
 	for (const [approvalId, pending] of [...ctx.pendingToolApprovals.entries()]) {
 		if (!ctx.hasSelectedPeer(pending.sessionId)) {
-			resolveToolApproval(ctx, approvalId, {
-				approved: false,
-				reason: "Cline Hub webview disconnected before approval was resolved.",
-			});
+			resolveToolApproval(
+				ctx,
+				approvalId,
+				{
+					approved: false,
+					reason: "Cline Hub webview disconnected before approval was resolved.",
+				},
+				{ resolution: "offline", resolvedBy: "system" },
+			);
 		}
 	}
 }
@@ -91,25 +304,199 @@ export async function requestToolApprovalFromWebview(
 	request: ToolApprovalRequest,
 ): Promise<ToolApprovalResult> {
 	const mode = await resolveSessionApprovalMode(ctx, request.sessionId);
-	const decision = shouldAutoApproveTool(mode, request.toolName, request.input);
-	if (decision.autoApprove) {
-		// Auto-approve on the PC-side Hub so the session keeps running even when
-		// the phone is offline. The phone only sees the resulting tool events.
-		ctx.pushEvent(
-			"Tool auto-approved",
-			`${request.toolName} auto-approved (${mode})`,
-			"info",
-		);
-		broadcastHubState(ctx);
-		console.info(
-			`[approval-policy] auto-approved ${request.toolName} for session ${request.sessionId} (${mode})`,
-		);
-		return {
-			approved: true,
-			reason: `Auto-approved by Cline Hub (${mode}).`,
-		};
+	const runtime = getGatewayRuntime();
+	let gateway:
+		| {
+				evaluation: GatewayEvaluation;
+				commands: string[];
+				approvalMode: ApprovalMode;
+				toolName: string;
+				platform: string;
+				workspaceRoot: string;
+				cwd: string;
+				segments: Array<{
+					raw: string;
+					executable: string;
+					level: GatewayEvaluation["verdict"]["level"];
+					categories: string[];
+				}>;
+		  }
+		| undefined;
+
+	if (runtime.enabled && request.toolName === "run_commands") {
+		const parsed = extractRunCommands(request.input);
+		if (parsed) {
+			const tracked = ctx.sessions.get(request.sessionId);
+			const workspaceRoot =
+				tracked?.workspaceRoot ||
+				ctx.lastSessionContext?.workspaceRoot ||
+				process.cwd();
+			const cwd = tracked?.cwd || ctx.lastSessionContext?.cwd || workspaceRoot;
+			const platform = process.platform;
+			const evaluation = await runtime.evaluate({
+				sessionId: request.sessionId,
+				approvalMode: mode,
+				commands: parsed,
+				toolName: request.toolName,
+				context: buildGatewayContext(request.sessionId, workspaceRoot, cwd),
+			});
+			const commands = parsed.map(commandText);
+			let segmentOffset = 0;
+			const segments = parsed.map((command, index) => {
+				const raw = commands[index] ?? "";
+				const segmentCount =
+					command.kind === "shell"
+						? analyzeShell(command.command).segments.length
+						: 1;
+				const slice = evaluation.segmentClassifications.slice(
+					segmentOffset,
+					segmentOffset + segmentCount,
+				);
+				segmentOffset += segmentCount;
+				const segmentClassification =
+					slice.length > 0
+						? mergeClassifications(slice)
+						: evaluation.classification;
+				return {
+					raw,
+					executable: executableOf(raw),
+					level: segmentClassification.level,
+					categories: [...segmentClassification.categories],
+				};
+			});
+			const { verdict } = evaluation;
+			const auditBase = {
+				sessionId: request.sessionId,
+				platform,
+				toolName: request.toolName,
+				workspaceRoot,
+				cwd,
+				approvalMode: mode,
+				verdict,
+				commands,
+				segments,
+			};
+			const resolvedBy =
+				verdict.origin === "judge" ? ("judge" as const) : ("gateway" as const);
+			if (verdict.decision === "deny") {
+				try {
+					runtime.recordAudit(
+						buildGatewayAuditRecord({
+							...auditBase,
+							finalDecision: "deny",
+							resolution: evaluation.classification.forbidden
+								? "blocked"
+								: "auto_deny",
+							resolvedBy,
+						}),
+					);
+				} catch {
+					// Audit writes are best-effort.
+				}
+				ctx.pushEvent(
+					"Command blocked by gateway",
+					`${commands.join(" ; ")} (${verdict.level}): ${verdict.reasons.join("; ")}`,
+					"warn",
+				);
+				broadcastHubState(ctx);
+				return {
+					approved: false,
+					reason: `Blocked by approval gateway (${verdict.level}): ${
+						verdict.reasons.join("; ") || "policy denied"
+					}`,
+				};
+			}
+			if (
+				(verdict.decision === "allow" ||
+					verdict.decision === "allow_with_constraints") &&
+				mode !== "manual"
+			) {
+				try {
+					runtime.recordAudit(
+						buildGatewayAuditRecord({
+							...auditBase,
+							finalDecision: verdict.decision,
+							resolution: "auto_allow",
+							resolvedBy,
+						}),
+					);
+				} catch {
+					// Audit writes are best-effort.
+				}
+				ctx.pushEvent(
+					"Command auto-approved by gateway",
+					`${request.toolName} auto-approved (${verdict.level}${
+						verdict.constraints.length > 0
+							? `, ${verdict.constraints.length} constraint(s)`
+							: ""
+					})`,
+					"info",
+				);
+				broadcastHubState(ctx);
+				console.info(
+					`[gateway] auto-approved ${commands.join(" ; ")} for session ${request.sessionId} (${verdict.level})`,
+				);
+				scheduleAcceptanceIfDue(ctx, runtime, request.sessionId, workspaceRoot);
+				return {
+					approved: true,
+					reason: `Auto-approved by approval gateway (${verdict.level}).`,
+				};
+			}
+			gateway = {
+				evaluation,
+				commands,
+				approvalMode: mode,
+				toolName: request.toolName,
+				platform,
+				workspaceRoot,
+				cwd,
+				segments,
+			};
+		}
+	}
+
+	if (!gateway) {
+		const decision = shouldAutoApproveTool(mode, request.toolName, request.input);
+		if (decision.autoApprove) {
+			// Auto-approve on the PC-side Hub so the session keeps running even when
+			// the phone is offline. The phone only sees the resulting tool events.
+			ctx.pushEvent(
+				"Tool auto-approved",
+				`${request.toolName} auto-approved (${mode})`,
+				"info",
+			);
+			broadcastHubState(ctx);
+			console.info(
+				`[approval-policy] auto-approved ${request.toolName} for session ${request.sessionId} (${mode})`,
+			);
+			return {
+				approved: true,
+				reason: `Auto-approved by Cline Hub (${mode}).`,
+			};
+		}
 	}
 	if (!ctx.hasSelectedPeer(request.sessionId)) {
+		if (gateway) {
+			try {
+				runtime.recordAudit(
+					buildGatewayAuditRecord({
+						sessionId: request.sessionId,
+						platform: gateway.platform,
+						toolName: gateway.toolName,
+						workspaceRoot: gateway.workspaceRoot,
+						cwd: gateway.cwd,
+						approvalMode: gateway.approvalMode,
+						verdict: gateway.evaluation.verdict,
+						commands: gateway.commands,
+						finalDecision: "deny",
+						resolution: "offline",
+						resolvedBy: "hub",
+					}),
+				);
+			} catch {
+				// Audit writes are best-effort.
+			}
+		}
 		return {
 			approved: false,
 			reason: "No Cline Hub webview is attached to this session.",
@@ -126,15 +513,35 @@ export async function requestToolApprovalFromWebview(
 
 	return new Promise((resolve) => {
 		const timeout = setTimeout(() => {
-			resolveToolApproval(ctx, approvalId, {
-				approved: false,
-				reason: "Tool approval request timed out.",
-			});
+			resolveToolApproval(
+				ctx,
+				approvalId,
+				{
+					approved: false,
+					reason: "Tool approval request timed out.",
+				},
+				{ resolution: "timeout", resolvedBy: "hub" },
+			);
 		}, 10 * 60_000);
 		ctx.pendingToolApprovals.set(approvalId, {
 			sessionId: request.sessionId,
 			resolve,
 			timeout,
+			createdAt: Date.now(),
+			...(gateway
+				? {
+						gateway: {
+							verdict: gateway.evaluation.verdict,
+							commands: gateway.commands,
+							approvalMode: gateway.approvalMode,
+							toolName: gateway.toolName,
+							platform: gateway.platform,
+							workspaceRoot: gateway.workspaceRoot,
+							cwd: gateway.cwd,
+							segments: gateway.segments,
+						},
+					}
+				: {}),
 		});
 		ctx.sendToSelectedPeers(request.sessionId, {
 			type: "approval_request",
@@ -147,6 +554,9 @@ export async function requestToolApprovalFromWebview(
 			toolName: request.toolName,
 			input: request.input,
 			policy: request.policy as Record<string, unknown> | undefined,
+			...(gateway
+				? { gateway: toWebviewGatewaySummary(gateway.evaluation.verdict) }
+				: {}),
 		});
 	});
 }
@@ -157,12 +567,17 @@ export function handleToolApprovalResponse(
 ): void {
 	const approvalId = frame.approvalId.trim();
 	if (!approvalId) return;
-	const resolved = resolveToolApproval(ctx, approvalId, {
-		approved: frame.approved,
-		reason:
-			frame.reason ??
-			(frame.approved ? "Approved in Cline Hub." : "Rejected in Cline Hub."),
-	});
+	const resolved = resolveToolApproval(
+		ctx,
+		approvalId,
+		{
+			approved: frame.approved,
+			reason:
+				frame.reason ??
+				(frame.approved ? "Approved in Cline Hub." : "Rejected in Cline Hub."),
+		},
+		{ resolvedBy: "peer", remember: frame.remember === true },
+	);
 	if (!resolved) {
 		console.warn(`Ignoring unknown tool approval response: ${approvalId}`);
 	}

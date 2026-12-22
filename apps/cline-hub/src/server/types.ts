@@ -5,6 +5,8 @@ import type {
 	WebviewInboundMessage,
 	WebviewReasonLevel,
 } from "../webview-protocol";
+import type { ApprovalMode } from "./approval-policy";
+import type { GatewayVerdict } from "./gateway/types";
 
 export type BrowserFrame = WebviewInboundMessage | { type: "restart_hub" };
 
@@ -63,10 +65,28 @@ export type BrowserPeer = {
 	sending: boolean;
 };
 
+export type PendingGatewayApproval = {
+	verdict: GatewayVerdict;
+	commands: string[];
+	approvalMode: ApprovalMode;
+	toolName: string;
+	platform: string;
+	workspaceRoot: string;
+	cwd: string;
+	segments?: Array<{
+		raw: string;
+		executable: string;
+		level: GatewayVerdict["level"];
+		categories: string[];
+	}>;
+};
+
 export type PendingToolApproval = {
 	sessionId: string;
 	resolve: (result: ToolApprovalResult) => void;
 	timeout: ReturnType<typeof setTimeout>;
+	createdAt: number;
+	gateway?: PendingGatewayApproval;
 };
 
 export type JsonRecord = Record<string, unknown>;

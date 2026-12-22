@@ -21,7 +21,7 @@ export function parseApprovalMode(value: unknown): ApprovalMode | undefined {
 		: undefined;
 }
 
-type ParsedCommand =
+export type ParsedCommand =
 	| { kind: "shell"; command: string }
 	| { kind: "argv"; command: string; args: string[] };
 
@@ -533,7 +533,7 @@ const READ_ONLY_ARG_GUARDS: Record<string, ArgGuard> = {
 	python3: versionOnly(["--version", "-V"])
 };
 
-function readOnlyRejection(command: ParsedCommand): string | undefined {
+export function readOnlyRejection(command: ParsedCommand): string | undefined {
 	const analysis = inspectCommand(command);
 	if (!analysis.ok) return analysis.reason;
 	if (hasPathSeparator(analysis.executable)) {
@@ -853,7 +853,7 @@ function hasInlineInterpreterFlag(name: string, args: string[]): boolean {
 	);
 }
 
-function dangerousRejection(command: ParsedCommand): string | undefined {
+export function dangerousRejection(command: ParsedCommand): string | undefined {
 	const analysis = inspectCommand(command);
 	if (!analysis.ok) return analysis.reason;
 	const name = normalizeExecutable(analysis.executable);
