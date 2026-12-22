@@ -78,12 +78,62 @@ describe("classifyCommand", () => {
 	});
 
 	it("classifies read-only git subcommands as low risk", () => {
-		for (const command of ["git status", "git log --oneline -5", "git diff"]) {
+		for (const command of [
+			"git status",
+			"git log --oneline -5",
+			"git diff",
+			"git ls-remote --tags https://github.com/opencv/opencv.git 'refs/tags/4.9*'",
+		]) {
 			const result = classifyCommand({ kind: "shell", command }, ctx);
 			expect(result.classification.level).toBe("L1");
 			expect(result.classification.gray).toBe(false);
 			expect(result.classification.requiresHuman).toBe(false);
 		}
+		const lsRemote = classifyCommand(
+			{
+				kind: "shell",
+				command:
+					"git ls-remote --tags https://github.com/opencv/opencv.git 'refs/tags/4.9*'",
+			},
+			ctx,
+		);
+		expect(
+			lsRemote.classification.constraints.some(
+				(constraint) => constraint.kind === "network_allowlist",
+			),
+		).toBe(true);
+	});
+
+	it("treats version/help queries and simple read-only pipelines as low risk", () => {
+		for (const command of [
+			"git --version",
+			"cmake --version",
+			"g++ --version",
+			"python3 --version",
+			"node -v",
+			"dpkg -l python3-dev | awk '/^ii/{print $2, $3}'",
+		]) {
+			const result = classifyCommand({ kind: "shell", command }, ctx);
+			expect(["L0", "L1"], command).toContain(result.classification.level);
+			expect(result.classification.gray, command).toBe(false);
+			expect(result.classification.requiresHuman, command).toBe(false);
+		}
+	});
+
+	it("keeps side-effecting awk programs and real builds in the gray zone", () => {
+		const awk = classifyCommand(
+			{ kind: "shell", command: "awk 'BEGIN{system(\"touch /tmp/x\")}'" },
+			ctx,
+		);
+		expect(awk.classification.level).toBe("L2");
+		expect(awk.classification.gray).toBe(true);
+
+		const build = classifyCommand(
+			{ kind: "shell", command: "cmake -S src -B build" },
+			ctx,
+		);
+		expect(build.classification.level).toBe("L2");
+		expect(build.classification.gray).toBe(true);
 	});
 
 	it("keeps irreversible external side effects at L3", () => {

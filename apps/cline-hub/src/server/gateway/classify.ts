@@ -807,6 +807,7 @@ function classifyGit(
 		"describe",
 		"rev-parse",
 		"ls-files",
+		"ls-remote",
 		"shortlog",
 		"grep",
 		"diff",
@@ -827,9 +828,21 @@ function classifyGit(
 		remoteReadOnly
 	) {
 		raise(result, "L1", "git-readonly", `git ${subcommand} is read-only`);
-		result.constraints = mergeConstraints(result.constraints, [
-			{ kind: "workspace_only", detail: "git repository in workspace" },
-		]);
+		if (subcommand === "ls-remote") {
+			// ls-remote only queries remote refs; it never writes the workspace.
+			const hosts = extractNetworkHosts(rest);
+			result.networkHosts = hosts;
+			result.constraints = mergeConstraints(result.constraints, [
+				{
+					kind: "network_allowlist",
+					detail: hosts.join(", ") || "git remote host",
+				},
+			]);
+		} else {
+			result.constraints = mergeConstraints(result.constraints, [
+				{ kind: "workspace_only", detail: "git repository in workspace" },
+			]);
+		}
 		return result;
 	}
 	if (["merge", "rebase", "cherry-pick", "revert", "stash"].includes(subcommand)) {
@@ -3979,6 +3992,118 @@ const SAFE_BUILTINS = new Set([
 	"dirname",
 ]);
 
+const VERSION_QUERY_FLAGS = new Set([
+	"--version",
+	"-version",
+	"-v",
+	"-V",
+	"--help",
+	"-h",
+	"-?",
+	"/?",
+]);
+
+function isVersionOrHelpQuery(args: string[]): boolean {
+	return (
+		args.length > 0 &&
+		args.every((arg) => VERSION_QUERY_FLAGS.has(arg.toLowerCase()))
+	);
+}
+
+function isKnownVersionQueryCommand(name: string): boolean {
+	return (
+		name === "git" ||
+		name === "uv" ||
+		name === "cargo" ||
+		name === "go" ||
+		name === "rustc" ||
+		BUILD_TOOLS.has(name) ||
+		INTERPRETER_SCRIPTS.has(name) ||
+		SHELL_INTERPRETERS.has(name) ||
+		NPM_LIKE_COMMANDS.has(name) ||
+		PIP_LIKE_COMMANDS.has(name) ||
+		OTHER_PACKAGE_MANAGER_COMMANDS.has(name) ||
+		SYSTEM_PACKAGE_MANAGERS.has(name) ||
+		NETWORK_COMMANDS.has(name) ||
+		CONTAINER_COMMANDS.has(name) ||
+		GH_CLI.has(name)
+	);
+}
+
+// awk can execute commands (system()/pipes) or write files (print > file);
+// allow only clearly data-filtering programs. Anything else stays gray.
+const AWK_DISALLOWED_PROGRAM =
+	/(\bsystem\s*\(|\bgetline\b|\bclose\s*\(|\bfflush\s*\(|@load|@include|\bENVIRON\b|[|><`])/;
+
+function classifyAwkCommand(
+	name: string,
+	args: string[],
+	result: CommandClassification,
+): CommandClassification {
+	const positional: string[] = [];
+	let unsafeInvocation = false;
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index];
+		if (arg === "--") {
+			positional.push(...args.slice(index + 1));
+			break;
+		}
+		if (!arg.startsWith("-") || arg === "-") {
+			positional.push(arg);
+			continue;
+		}
+		if (
+			arg === "-F" ||
+			arg === "-v" ||
+			arg === "--field-separator" ||
+			arg === "--assign"
+		) {
+			index += 1;
+			continue;
+		}
+		if (
+			arg.startsWith("-F") ||
+			arg.startsWith("-v") ||
+			arg.startsWith("--field-separator=") ||
+			arg.startsWith("--assign=")
+		) {
+			continue;
+		}
+		// -f/-i/-e/-E/unknown flags may load external programs or edit in place.
+		unsafeInvocation = true;
+		break;
+	}
+	const program = positional[0];
+	if (unsafeInvocation || !program) {
+		raise(
+			result,
+			"L2",
+			"unknown-command",
+			`${name} flags or missing program cannot be statically verified`,
+		);
+		result.gray = true;
+		return result;
+	}
+	if (AWK_DISALLOWED_PROGRAM.test(program)) {
+		raise(
+			result,
+			"L2",
+			"unknown-command",
+			`${name} program can execute commands or write files`,
+		);
+		result.gray = true;
+		return result;
+	}
+	result.rollback = "";
+	raise(
+		result,
+		"L0",
+		"read-only",
+		`${name} filters text without executing commands or writing files`,
+	);
+	return result;
+}
+
 function classifyRemoteCommand(
 	name: string,
 	args: string[],
@@ -4101,6 +4226,11 @@ function classifyNamedCommand(
 	result: CommandClassification,
 	depth: number,
 ): CommandClassification {
+	if (isKnownVersionQueryCommand(name) && isVersionOrHelpQuery(args)) {
+		result.rollback = "";
+		raise(result, "L0", "read-only", `${name} only reports version/help`);
+		return result;
+	}
 	if (SHELL_INTERPRETERS.has(name)) {
 		return classifyShellInterpreter(name, args, ctx, result, depth);
 	}
@@ -4187,6 +4317,9 @@ function classifyNamedCommand(
 	}
 	if (name === "sed") {
 		return classifySedCommand(args, ctx, result);
+	}
+	if (name === "awk" || name === "gawk" || name === "mawk" || name === "nawk") {
+		return classifyAwkCommand(name, args, result);
 	}
 	if (name === "cd" || name === "pushd" || name === "popd") {
 		return classifyDirectoryChange(name, args, ctx, result);
